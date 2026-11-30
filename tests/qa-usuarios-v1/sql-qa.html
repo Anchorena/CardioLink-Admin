@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>QA SQL · Gestión de usuarios V1 · Bloque 1</title>
+<style>body{font:13px/1.5 system-ui;margin:16px}pre{white-space:pre-wrap}.ok{color:#166534}.fail{color:#b91c1c;font-weight:700}</style></head>
+<body><h2>QA SQL · Gestión de usuarios V1 · Bloque 1 (PostgreSQL real vía PGlite)</h2><pre id="out">cargando…</pre>
+<script type="module">
+import { PGlite } from 'https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.2.17/dist/index.js';
+const out = document.getElementById('out');
+const results = []; window.__results = results; window.__done = false;
+const log = (ok, name, extra) => { results.push({ ok, name, extra: extra || '' }); out.innerHTML += `\n<span class="${ok ? 'ok' : 'fail'}">${ok ? 'OK  ' : 'FALLA'}</span> ${name}${extra ? ' — ' + extra : ''}`; };
+const text = async (f) => (await fetch(f + '?' + Date.now())).text();
+const P = '../../docs/propuestas/pending_review_';
+let db;
+const q = (s, p) => db.query(s, p).then((r) => r.rows);
+async function err(fn) { try { await fn(); return null; } catch (e) { try { await db.exec('rollback'); } catch (e2) {} return String(e.message || e); } }
+async function t(name, fn) { try { const r = await fn(); if (r === false) log(false, name); else log(true, name, typeof r === 'string' ? r : ''); } catch (e) { log(false, name, 'EXCEPCIÓN: ' + (e.message || e)); } }
+const expectErr = (e, re) => { if (!e) throw new Error('se esperaba un error y no ocurrió'); if (re && !re.test(e)) throw new Error('error distinto: ' + e); return e.slice(0, 110); };
+async function como(role, fn) { await db.exec(`reset role; set role ${role};`); try { return await fn(); } finally { await db.exec('reset role;'); } }
+async function base() {
+  db = new PGlite();
+  await db.exec(await text('stubs.sql'));
+  await db.exec(await text(P + 'seguridad_clinica_v1_p1_asociaciones.sql'));
+  await db.exec(await text('stubs_post_p1.sql'));
+}
+const snap = () => q(`select
+  (select md5(coalesce(string_agg(concat_ws('~', tablename, policyname, cmd, permissive, roles::text, qual, with_check), '|' order by tablename, policyname), '')) from pg_policies where schemaname='public') pol,
+  (select md5(coalesce(string_agg(relname || ':' || coalesce(relacl::text, ''), '|' order by relname), '')) from pg_class where relnamespace='public'::regnamespace and relkind='r' and relname not like 'cardiolink\\_usuarios\\_%') acl,
+  (select md5(coalesce(string_agg(oid::regprocedure::text || md5(prosrc), '|' order by oid::regprocedure::text), '')) from pg_proc where pronamespace='public'::regnamespace and proname not like 'cardiolink\\_usuario%' and proname <> 'cardiolink_mi_credencial_v1') fn,
+  (select md5(coalesce(string_agg(t::text, '|' order by t.user_id), '')) from public.cardiolink_user_roles t) roles,
+  (select md5(coalesce(string_agg(t::text, '|' order by t.secretaria_user_id, t.medico_user_id), '')) from public.cardiolink_secretaria_medicos t) asoc,
+  (select md5(payload::text) from public.cardiolink_atenciones where id='__cardiolink_config_v1') cfg`).then((r) => JSON.stringify(r[0]));
+
+try {
+  await base();
+  const APPLY = await text(P + 'usuarios_v1.sql'), ROLLBACK = await text(P + 'usuarios_v1_rollback.sql'), CHECKS = await text(P + 'usuarios_v1_checks.sql');
+  const antes = await snap();
+  await t('00 estado de partida: checks previos indican "no aplicado" y precondiciones OK', async () => {
+    const r = (await q(CHECKS))[0].checks_usuarios_v1; if (r.aplicado !== false || r.precondiciones_ok !== true) throw new Error(JSON.stringify(r)); return JSON.stringify(r).slice(0, 120);
+  });
+  await t('01 aplicar el SQL completo (precondiciones + postcondiciones) sobre el estado de Production', async () => { await db.exec(APPLY); });
+  await t('02 re-aplicar se rechaza ("ya está aplicado") y no cambia nada', async () => expectErr(await err(() => db.exec(APPLY)), /ya está aplicado/));
+  await t('03 checks posteriores: aplicado, 3 tablas con RLS, 25 funciones, grants correctos, 2 triggers en user_roles', async () => {
+    const r = (await q(CHECKS))[0].checks_usuarios_v1;
+    if (r.aplicado !== true || r.tablas_con_rls !== 3 || r.funciones !== 25 || r.grants_ok !== true || r.triggers_user_roles !== 2 || r.search_path_fijo_en_todas !== true) throw new Error(JSON.stringify(r));
+    return JSON.stringify(r).slice(0, 140);
+  });
+  await t('04 NO cambia nada existente: políticas, privilegios de tablas previas, funciones previas, roles, asociaciones y configuración legacy idénticos', async () => {
+    const d = await snap(); if (d !== antes) throw new Error('cambió algo: ' + antes + ' vs ' + d);
+  });
+  await t('05 preexistentes: las asociaciones (RPC y tablas de p1) siguen con su lógica original (md5 de las funciones de p1 intacto)', async () => {
+    const r = await q(`select count(*)::int n from pg_proc where proname in ('cardiolink_asociar_secretaria_medico_v1','cardiolink_listar_asociaciones_v1') and pronamespace='public'::regnamespace`); if (r[0].n !== 2) throw new Error(r[0].n);
+  });
+  await t('06 rollback sin datos: elimina todo (tablas, funciones, triggers) y deja el estado idéntico al inicial', async () => {
+    await db.exec(ROLLBACK);
+    const r = (await q(CHECKS))[0].checks_usuarios_v1; if (r.aplicado !== false || r.funciones !== 0 || r.tablas !== 0) throw new Error(JSON.stringify(r));
+    const d = await snap(); if (d !== antes) throw new Error('el rollback no restauró el estado'); return 'estado restaurado';
+  });
+  await t('07 rollback repetido se rechaza ("no está aplicado")', async () => expectErr(await err(() => db.exec(ROLLBACK)), /no está aplicado/));
+  await t('08 ciclo completo: aplicar → rollback → aplicar', async () => { await db.exec(APPLY); await db.exec(ROLLBACK); await db.exec(APPLY); });
+
+  // ---- precondiciones: aborta sin cambiar nada
+  await t('09 precondición: sin el índice único de professional_id, el apply se rechaza', async () => {
+    await db.exec(ROLLBACK); await db.exec('drop index public.cardiolink_user_roles_professional_id_uq');
+    const e = expectErr(await err(() => db.exec(APPLY)), /índice único parcial sobre cardiolink_user_roles\(professional_id\)/);
+    await db.exec('create unique index cardiolink_user_roles_professional_id_uq on public.cardiolink_user_roles (professional_id) where professional_id is not null'); return e;
+  });
+  await t('10 precondición: si authenticated pudiera leer cardiolink_user_roles, el apply se rechaza', async () => {
+    await db.exec('grant select on public.cardiolink_user_roles to authenticated');
+    const e = expectErr(await err(() => db.exec(APPLY)), /ningún privilegio para anon\/authenticated/); await db.exec('revoke select on public.cardiolink_user_roles from authenticated'); return e;
+  });
+  await t('11 precondición: sin la parte 1 de asociaciones (p1), el apply se rechaza', async () => {
+    const d2 = new PGlite(); await d2.exec(await text('stubs.sql'));
+    let e = null; try { await d2.exec(APPLY); } catch (x) { e = String(x.message || x); }
+    return expectErr(e, /faltan cardiolink_user_roles \/ cardiolink_secretaria_medicos/);
+  });
+
+  // ---- rollback con datos: se niega sin confirmación
+  await t('12 rollback con eventos/cuentas pendientes se NIEGA sin confirmación y no borra nada', async () => {
+    await db.exec(APPLY);
+    await db.exec(`insert into auth.users (id, email) values ('00000000-0000-0000-0000-0000000000a1','adm@cardiolink.local');
+                   insert into public.cardiolink_user_roles (user_id, cardiolink_user_key, base_role, active) values ('00000000-0000-0000-0000-0000000000a1','adm@cardiolink.local','admin',true)`);
+    const n = (await q('select count(*)::int n from public.cardiolink_usuarios_eventos_v1'))[0].n; if (n < 1) throw new Error('el trigger de auditoría no registró el alta del admin');
+    const e = expectErr(await err(() => db.exec(ROLLBACK)), /Rollback abortado/);
+    const n2 = (await q('select count(*)::int n from public.cardiolink_usuarios_eventos_v1'))[0].n; if (n2 !== n) throw new Error('se borraron eventos'); return e;
+  });
+  await t('13 rollback con confirmación explícita (cardiolink.rollback_confirmado=si) elimina todo, incluso con eventos', async () => {
+    await db.exec(`select set_config('cardiolink.rollback_confirmado','si',false)`); await db.exec(ROLLBACK); await db.exec(`select set_config('cardiolink.rollback_confirmado','',false)`);
+    const r = (await q(CHECKS))[0].checks_usuarios_v1; if (r.aplicado !== false || r.tablas !== 0 || r.funciones !== 0) throw new Error(JSON.stringify(r));
+    const trg = (await q(`select count(*)::int n from pg_trigger where tgrelid='public.cardiolink_user_roles'::regclass and not tgisinternal`))[0].n; if (trg !== 1) throw new Error('quedó el trigger de auditoría o falta el de sellado: ' + trg);
+  });
+} catch (e) { log(false, 'EXCEPCIÓN GENERAL', e.message || String(e)); }
+const fallas = results.filter((r) => !r.ok).length;
+out.innerHTML += `\n\n<b>${results.length - fallas}/${results.length} OK · ${fallas} falla(s)</b>`;
+window.__done = true;
+</script></body></html>

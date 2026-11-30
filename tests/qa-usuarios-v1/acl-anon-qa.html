@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>QA · ACL de funciones accesibles por anon · PGlite</title>
+<style>body{font:13px/1.5 system-ui;margin:16px}pre{white-space:pre-wrap}.ok{color:#166534}.fail{color:#b91c1c;font-weight:700}</style></head>
+<body><h2>QA local del cierre a anon de 3 funciones (PostgreSQL real vía PGlite)</h2>
+<p>Reproduce el estado de Production: las 3 funciones SECURITY DEFINER con EXECUTE para PUBLIC, anon, authenticated y service_role (copias EXACTAS del código), políticas TO authenticated que las usan, y otras funciones con anon que NO deben tocarse.</p><pre id="out">cargando…</pre>
+<script type="module">
+import { PGlite } from 'https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.2.17/dist/index.js';
+const out = document.getElementById('out'); const results = []; window.__results = results; window.__done = false;
+const log = (ok, name, extra) => { results.push({ ok, name, extra: extra || '' }); out.innerHTML += `\n<span class="${ok ? 'ok' : 'fail'}">${ok ? 'OK  ' : 'FALLA'}</span> ${name}${extra ? ' — ' + String(extra).slice(0, 240) : ''}`; };
+const texto = async (f) => (await fetch(f + '?' + Date.now())).text();
+const P = '../../docs/propuestas/pending_review_';
+let db; const q = (s) => db.query(s).then((r) => r.rows);
+async function t(n, fn) { try { const r = await fn(); log(true, n, typeof r === 'string' ? r : ''); } catch (e) { log(false, n, e.message || String(e)); } }
+async function err(fn) { try { await fn(); return null; } catch (e) { try { await db.exec('rollback'); } catch (_e) { /* ok */ } try { await db.exec('reset role'); } catch (_e) { /* ok */ } return String(e.message || e); } }
+const aserta = (c, m) => { if (!c) throw new Error('FALLA ' + m); };
+const U = { adm: '00000000-0000-4000-8000-000000000002', med: '00000000-0000-4000-8000-000000000005' };
+async function base(conFunciones = true) {
+  db = new PGlite();
+  await db.exec(`create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls;
+    create schema auth; create function auth.uid() returns uuid language sql stable as $$ select nullif(nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub', '')::uuid $$;
+    grant usage on schema auth, public to anon, authenticated, service_role; grant execute on function auth.uid() to anon, authenticated, service_role;
+    create table public.cardiolink_user_roles (user_id uuid primary key, base_role text not null, active boolean not null default true, professional_id text);
+    insert into public.cardiolink_user_roles values ('${U.adm}','admin',true,null),('${U.med}','medico',true,'dr_x');`);
+  if (!conFunciones) return;
+  await db.exec(`
+    CREATE OR REPLACE FUNCTION public.cardiolink_es_admin_u_owner() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO 'pg_catalog', 'public' AS $function$ select exists (select 1 from public.cardiolink_user_roles r where r.user_id = auth.uid() and r.active and r.base_role in ('owner','admin')); $function$;
+    CREATE OR REPLACE FUNCTION public.cardiolink_es_propio_profesional(p_profesional_id text) RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO 'pg_catalog', 'public' AS $function$ select exists (select 1 from public.cardiolink_user_roles r where r.user_id = auth.uid() and r.active and r.professional_id = p_profesional_id); $function$;
+    CREATE OR REPLACE FUNCTION public.cardiolink_has_communications_access() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO 'pg_catalog', 'public' AS $function$ select exists (select 1 from public.cardiolink_user_roles as user_role where user_role.user_id = auth.uid() and user_role.active and user_role.base_role in ('owner','admin','secretaria','medico')); $function$;
+    CREATE FUNCTION public.cardiolink_pendiente_mutar_v1(p text) RETURNS text LANGUAGE sql SECURITY DEFINER AS $f$ select 'otra funcion'::text $f$;   -- otra función con anon: NO se toca
+    REVOKE EXECUTE ON FUNCTION public.cardiolink_pendiente_mutar_v1(text) FROM PUBLIC; GRANT EXECUTE ON FUNCTION public.cardiolink_pendiente_mutar_v1(text) TO anon, authenticated, service_role;   -- como en Production: anon sin PUBLIC
+    GRANT EXECUTE ON FUNCTION public.cardiolink_es_admin_u_owner(), public.cardiolink_es_propio_profesional(text), public.cardiolink_has_communications_access() TO PUBLIC, anon, authenticated, service_role;
+    create table public.cardiolink_comunicaciones_config (id int primary key, v text); insert into public.cardiolink_comunicaciones_config values (1,'x');
+    alter table public.cardiolink_comunicaciones_config enable row level security; grant select on public.cardiolink_comunicaciones_config to authenticated;
+    create policy cfg_select on public.cardiolink_comunicaciones_config for select to authenticated using (public.cardiolink_has_communications_access());`);
+}
+const como = async (rol, sql, uid) => { await db.exec(`select set_config('request.jwt.claims', ${uid ? `'{"sub":"${uid}"}'` : "''"}, false); reset role; set role ${rol};`); try { return await q(sql); } finally { await db.exec(`reset role; select set_config('request.jwt.claims','',false);`); } };
+const acl = () => q(`select p.oid::regprocedure::text f, coalesce((select string_agg(coalesce(nullif(g.grantee::regrole::text,'-'),'PUBLIC') || ':' || g.privilege_type, ',' order by g.grantee::regrole::text, g.privilege_type) from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) g), '') a from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname like 'cardiolink%' order by 1`).then((r) => JSON.stringify(r));
+const denegado = (m) => m && /permission denied/i.test(m);
+const TRES = ['cardiolink_es_admin_u_owner()', 'cardiolink_es_propio_profesional(\'x\')', 'cardiolink_has_communications_access()'];
+try {
+  const INCR = await texto(P + 'acl_funciones_anon_v1.sql'), RB = await texto(P + 'acl_funciones_anon_v1_rollback.sql');
+  await base(); const acl0 = await acl();
+  await t('A0 DIAGNÓSTICO (antes): anon ejecuta las 3 funciones (devuelven false: no exponen datos) y otra función con anon existe', async () => {
+    for (const f of TRES) { const r = await como('anon', `select public.${f} as v`); aserta(r[0].v === false, f); } aserta((await como('anon', `select public.cardiolink_pendiente_mutar_v1('x') v`))[0].v === 'otra funcion', 'otra'); });
+  await t('A1 aplicar: anon deja de poder ejecutar las 3 (permission denied); PUBLIC ya no tiene EXECUTE; authenticated y service_role conservan', async () => {
+    await db.exec(INCR); for (const f of TRES) { const m = await err(() => como('anon', `select public.${f} as v`)); aserta(denegado(m), 'anon/' + f + ': ' + m); aserta((await como('service_role', `select public.${f} as v`)).length === 1, 'service_role'); }
+    const p = await q(`select count(*)::int c from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) g where p.proname in ('cardiolink_es_admin_u_owner','cardiolink_es_propio_profesional','cardiolink_has_communications_access') and g.grantee = 0`); aserta(p[0].c === 0, 'PUBLIC sigue'); });
+  await t('A2 la app sigue funcionando: authenticated con sesión recibe true/false correctos (administrador, médico propio, sin rol)', async () => {
+    aserta((await como('authenticated', 'select public.cardiolink_es_admin_u_owner() v', U.adm))[0].v === true && (await como('authenticated', 'select public.cardiolink_es_admin_u_owner() v', U.med))[0].v === false, 'es_admin');
+    aserta((await como('authenticated', `select public.cardiolink_es_propio_profesional('dr_x') v`, U.med))[0].v === true && (await como('authenticated', `select public.cardiolink_es_propio_profesional('otro') v`, U.med))[0].v === false, 'propio');
+    aserta((await como('authenticated', 'select public.cardiolink_has_communications_access() v', U.adm))[0].v === true, 'communications'); });
+  await t('A3 las políticas TO authenticated que usan la función siguen funcionando (lectura con rol; sin rol no lee)', async () => { aserta((await como('authenticated', 'select count(*)::int c from public.cardiolink_comunicaciones_config', U.adm))[0].c === 1, 'con rol'); aserta((await como('authenticated', 'select count(*)::int c from public.cardiolink_comunicaciones_config', '00000000-0000-4000-8000-0000000000ff'))[0].c === 0, 'sin rol'); });
+  await t('A4 NO se toca nada más: la otra función conserva anon; el ACL de todas las demás funciones es idéntico', async () => {
+    aserta((await como('anon', `select public.cardiolink_pendiente_mutar_v1('x') v`))[0].v === 'otra funcion', 'otra función'); const a1 = JSON.parse(await acl()), a0 = JSON.parse(acl0); const dif = a1.filter((x, i) => x.a !== a0[i].a).map((x) => x.f); aserta(dif.length === 3 && dif.every((f) => /es_admin_u_owner|es_propio_profesional|has_communications_access/.test(f)), 'cambiaron: ' + dif.join(',')); });
+  await t('A5 re-aplicar se rechaza ("ya está aplicado") y no cambia nada', async () => { const a = await acl(); const m = await err(() => db.exec(INCR)); aserta(m && /ya está aplicado/.test(m), String(m)); aserta((await acl()) === a, 'cambió'); });
+  await t('A6 ROLLBACK EXACTO: el ACL vuelve idéntico al de antes (PUBLIC, anon, authenticated, service_role); anon ejecuta otra vez; rollback repetido se rechaza; re-aplicable', async () => {
+    await db.exec(RB); aserta((await acl()) === acl0, 'ACL distinto\n' + (await acl()) + '\n' + acl0); aserta((await como('anon', 'select public.cardiolink_es_admin_u_owner() v'))[0].v === false, 'anon tras rollback'); const m = await err(() => db.exec(RB)); aserta(m && /no está aplicado/.test(m), String(m)); await db.exec(INCR); await db.exec(RB); });
+  await t('A7 estado tipo STAGING (ya sin anon): el script lo reconoce y no repite; sin las funciones (otra base) no hace nada', async () => { await base(); await db.exec(INCR); const m = await err(() => db.exec(INCR)); aserta(m && /ya está aplicado/.test(m), String(m)); await base(false); const e1 = await err(() => db.exec(INCR)), e2 = await err(() => db.exec(RB)); aserta(!e1 && !e2, String(e1) + String(e2)); });
+  const MUT = [
+    ['no se revocara a anon', "EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC, anon', v_s);", 'NULL;', 'A1'],
+    ['no se revocara a PUBLIC (sólo a anon)', "FROM PUBLIC, anon', v_s);", "FROM anon', v_s);", 'A1'],
+    ['se quitara también a authenticated (y no se le devolviera)', "FROM PUBLIC, anon', v_s);\n    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO authenticated, service_role', v_s);", "FROM PUBLIC, anon, authenticated', v_s);\n    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', v_s);", 'A2'],
+    ['se tocara otra función (revocar todas las funciones cardiolink a anon)', "EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC, anon', v_s);", "EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC, anon', v_s); REVOKE EXECUTE ON FUNCTION public.cardiolink_pendiente_mutar_v1(text) FROM anon;", 'A4']
+  ];
+  for (const [d, de, a, quien] of MUT) await t('A8 mutación: si ' + d + ', la prueba ' + quien + ' la DETECTA', async () => {
+    aserta(INCR.split(de).length === 2, 'mutación no aplicable'); await base(); let det = false; const m = await err(() => db.exec(INCR.replace(de, a))); if (m) det = true;
+    else if (quien === 'A1') { for (const f of TRES) { const e = await err(() => como('anon', `select public.${f} as v`)); if (!denegado(e)) det = true; } }
+    else if (quien === 'A2') { const e = await err(() => como('authenticated', 'select public.cardiolink_es_admin_u_owner() v', U.adm)); if (e) det = true; }
+    else if (quien === 'A4') { const e = await err(() => como('anon', `select public.cardiolink_pendiente_mutar_v1('x') v`)); if (e) det = true; }
+    aserta(det, 'NO detectada'); });
+} catch (e) { log(false, 'EXCEPCIÓN GENERAL', e.stack || e.message || String(e)); }
+const f = results.filter((r) => !r.ok).length; out.innerHTML += `\n\n<b>${results.length - f}/${results.length} OK · ${f} falla(s)</b>`; window.__done = true;
+</script></body></html>

@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>QA · incremental nombres de secretarias · Gestión de usuarios V1</title>
+<style>body{font:13px/1.5 system-ui;margin:16px}pre{white-space:pre-wrap}.ok{color:#166534}.fail{color:#b91c1c;font-weight:700}</style></head>
+<body><h2>QA local del SQL INCREMENTAL de nombres de secretarias (PostgreSQL real vía PGlite)</h2>
+<p>Parte del Bloque 1 aplicado (maestro actual) y prueba: checks antes/después, aplicación, re-aplicación, rollback, escritura con revisión optimista y auditoría, validaciones, privilegios por rol, lectura sólo para owner/admin, CHECK de tabla, compatibilidad y mutaciones.</p><pre id="out">cargando…</pre>
+<script type="module">
+import { PGlite } from 'https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.2.17/dist/index.js';
+const out = document.getElementById('out'); const results = []; window.__results = results; window.__done = false;
+const log = (ok, name, extra) => { results.push({ ok, name, extra: extra || '' }); out.innerHTML += `\n<span class="${ok ? 'ok' : 'fail'}">${ok ? 'OK  ' : 'FALLA'}</span> ${name}${extra ? ' — ' + String(extra).slice(0, 240) : ''}`; };
+const texto = async (f) => (await fetch(f + '?' + Date.now())).text();
+const P = '../../docs/propuestas/pending_review_';
+let db; const q = (s) => db.query(s).then((r) => r.rows);
+async function t(n, fn) { try { const r = await fn(); log(true, n, typeof r === 'string' ? r : ''); } catch (e) { log(false, n, e.message || String(e)); } }
+async function err(fn) { try { await fn(); return null; } catch (e) { try { await db.exec('rollback'); } catch (_e) { /* sin transacción */ } try { await db.exec('reset role'); } catch (_e) { /* ok */ } return String(e.message || e); } }
+const aserta = (c, m) => { if (!c) throw new Error('FALLA ' + m); };
+async function base(sql) { db = new PGlite(); await db.exec(await texto('stubs.sql')); await db.exec(await texto(P + 'seguridad_clinica_v1_p1_asociaciones.sql')); await db.exec(await texto('stubs_post_p1.sql')); await db.exec('create table public.cardiolink_pacientes (id text primary key);'); if (sql) await db.exec(sql); return db; }
+const ids = { own: '00000000-0000-4000-8000-000000000001', adm: '00000000-0000-4000-8000-000000000002', sec: '00000000-0000-4000-8000-000000000003', sec2: '00000000-0000-4000-8000-000000000004', med: '00000000-0000-4000-8000-000000000005' };
+async function fixtures() {
+  await db.exec(`insert into auth.users (id, email) values ('${ids.own}','own@cardiolink.local'),('${ids.adm}','adm@cardiolink.local'),('${ids.sec}','sec@cardiolink.local'),('${ids.sec2}','sec2@cardiolink.local'),('${ids.med}','med@cardiolink.local')`);
+  await db.exec(`insert into public.cardiolink_user_roles (user_id, cardiolink_user_key, base_role, active) values ('${ids.own}','own@cardiolink.local','owner',true),('${ids.adm}','adm@cardiolink.local','admin',true),('${ids.sec}','sec@cardiolink.local','secretaria',true),('${ids.sec2}','sec2@cardiolink.local','secretaria',true),('${ids.med}','med@cardiolink.local','medico',true)`);
+}
+const rev = async (id) => (await q(`select revision from public.cardiolink_user_roles where user_id = '${id}'`))[0].revision;
+const nomb = (actor, user, n, a, r) => `select public.cardiolink_usuario_nombre_v1(${actor ? `'${actor}'` : 'null'}, ${user ? `'${user}'` : 'null'}, ${n === null ? 'null' : `'${n}'`}, ${a === null ? 'null' : `'${a}'`}, ${r === null || r === undefined ? 'null' : r}) as r`;
+async function comoServicio(sql) { await db.exec('reset role; set role service_role;'); try { return (await q(sql))[0].r; } finally { await db.exec('reset role;'); } }
+async function comoAuth(uid, sql) { await db.exec(`select set_config('request.jwt.claims', '{"sub":"${uid}"}', false); reset role; set role authenticated;`); try { return (await q(sql)); } finally { await db.exec(`reset role; select set_config('request.jwt.claims', '', false);`); } }
+const sinPrivilegio = (m) => m && /permission denied|must be owner/i.test(m);
+const eventos = async (uid) => q(`select accion, actor, antes, despues from public.cardiolink_usuarios_eventos_v1 where user_id = '${uid}' and accion = 'cambio_nombre' order by id`);
+const huella = () => q(`select (select md5(coalesce(string_agg(p.oid::regprocedure::text || md5(p.prosrc) || coalesce(p.proacl::text,'') || coalesce(p.proconfig::text,''), '|' order by p.oid::regprocedure::text), '')) from pg_proc p where p.pronamespace = 'public'::regnamespace) fn,
+  (select md5(string_agg(column_name || ':' || data_type, '|' order by table_name, column_name)) from information_schema.columns where table_schema = 'public') cols,
+  (select md5(coalesce(string_agg(conrelid::regclass::text || conname || pg_get_constraintdef(oid), '|' order by conrelid::regclass::text, conname), '')) from pg_constraint where connamespace = 'public'::regnamespace and conname <> 'cuev1_accion') cons`).then((r) => JSON.stringify(r[0]));
+try {
+  const MAESTRO = await texto(P + 'usuarios_v1.sql');
+  const INCR = await texto(P + 'usuarios_v1_incr_nombres.sql'), RB = await texto(P + 'usuarios_v1_incr_nombres_rollback.sql'), CHK = await texto(P + 'usuarios_v1_incr_nombres_checks.sql');
+  const chk = async () => (await q(CHK))[0].checks_incr_nombres;
+  await base(MAESTRO); await fixtures(); const huellaAntes = await huella(); const antes = await chk();
+  await t('N1 checks ANTES: sin_nombres, 0 columnas, 0 funciones, sin acceso directo a roles', async () => { aserta(antes.estado === 'sin_nombres' && antes.columnas === 0 && antes.funciones === 0 && antes.roles_con_nombre === null && antes.roles_sin_acceso_directo === true && antes.secretarias === 2, JSON.stringify(antes)); });
+  const listarAntes = await comoAuth(ids.adm, 'select public.cardiolink_usuarios_listar_v1() as r').then((r) => Object.keys(r[0].r.cuentas[0]).sort().join(','));
+  await t('N2 aplicar el incremental REAL: con_nombres, 2 columnas, 2 funciones, CHECK, acción de auditoría, privilegios_ok, +2 funciones del módulo', async () => {
+    await db.exec(INCR); const d = await chk();
+    aserta(d.estado === 'con_nombres' && d.columnas === 2 && d.funciones === 2 && d.check_nombre === true && d.accion_auditoria === true && d.privilegios_ok === true && d.roles_sin_acceso_directo === true && d.roles_con_nombre === 0 && d.roles_con_nombre_no_secretaria === 0 && d.funciones_modulo === antes.funciones_modulo + 2, JSON.stringify(d)); });
+  await t('N3 re-aplicar se rechaza ("ya está aplicado") y no cambia nada', async () => { const m = await err(() => db.exec(INCR)); aserta(m && /ya está aplicado/.test(m), String(m)); });
+  await t('N4 cuentas antiguas: ninguna fila queda con nombre (se muestra el usuario) y listar_v1 NO cambió', async () => {
+    aserta((await chk()).roles_con_nombre === 0, 'filas con nombre'); const l = await comoAuth(ids.adm, 'select public.cardiolink_usuarios_listar_v1() as r').then((r) => Object.keys(r[0].r.cuentas[0]).sort().join(',')); aserta(l === listarAntes, 'listar cambió: ' + l); });
+  let r;
+  await t('N5 completar el nombre de una cuenta existente (con su revisión): ok, cambio, revisión +1, nombre normalizado, evento cambio_nombre con actor y antes/después', async () => {
+    const r0 = await rev(ids.sec); r = await comoServicio(nomb(ids.adm, ids.sec, '  Ana   María ', ' Pérez ', r0));
+    aserta(r.ok && r.cambio === true && r.revision === r0 + 1 && r.nombre === 'Ana María' && r.apellido === 'Pérez', JSON.stringify(r));
+    const e = await eventos(ids.sec); aserta(e.length === 1 && e[0].actor === ids.adm && e[0].antes.nombre === null && e[0].despues.nombre === 'Ana María' && e[0].despues.revision === r0 + 1, JSON.stringify(e)); });
+  await t('N6 el mismo nombre otra vez: sin cambio, sin revisión nueva, sin evento (idempotente)', async () => {
+    const r1 = await rev(ids.sec); const x = await comoServicio(nomb(ids.adm, ids.sec, 'Ana María', 'Pérez', r1)); aserta(x.ok && x.cambio === false && (await rev(ids.sec)) === r1 && (await eventos(ids.sec)).length === 1, JSON.stringify(x)); });
+  await t('N7 revisión vieja: REVISION (55000) y no escribe; la revisión vigente sí', async () => {
+    const m = await err(() => comoServicio(nomb(ids.adm, ids.sec, 'Otra', 'Persona', (r.revision - 1)))); aserta(m && /recargá y reintentá/.test(m), String(m)); aserta((await q(`select nombre from public.cardiolink_user_roles where user_id='${ids.sec}'`))[0].nombre === 'Ana María', 'se escribió igual');
+    const st = await err(() => db.exec(`reset role; set role service_role; ${nomb(ids.adm, ids.sec, 'Otra', 'Persona', r.revision - 1)};`)); aserta(/recargá/.test(String(st)), 'error'); });
+  await t('N8 SQLSTATE y HINT de la revisión: 55000 / REVISION', async () => {
+    try { await db.exec(`reset role; set role service_role; ${nomb(ids.adm, ids.sec, 'Otra', 'Persona', 1)};`); aserta(false, 'no falló'); } catch (e) { await db.exec('reset role'); aserta(e.code === '55000' && /REVISION/.test(e.hint || ''), JSON.stringify({ c: e.code, h: e.hint })); } });
+  await t('N9 carga inicial SIN revisión (NULL) sólo si el nombre está vacío; si ya hay nombre, REVISION y no pisa', async () => {
+    const a = await comoServicio(nomb(ids.adm, ids.sec2, 'Lucía', 'Gómez', null)); aserta(a.ok && a.cambio === true, JSON.stringify(a));
+    const m = await err(() => comoServicio(nomb(ids.adm, ids.sec2, 'Otra', 'Persona', null))); aserta(m && /recargá y reintentá/.test(m), String(m)); aserta((await q(`select nombre from public.cardiolink_user_roles where user_id='${ids.sec2}'`))[0].nombre === 'Lucía', 'pisó el nombre'); });
+  await t('N10 sólo secretarías: médico, administrador y dueño se rechazan (ROL_NO_APLICA) y no cambian', async () => {
+    for (const u of [ids.med, ids.adm, ids.own]) { try { await db.exec(`reset role; set role service_role; ${nomb(ids.adm, u, 'Ana', 'Pérez', null)};`); aserta(false, 'aceptó ' + u); } catch (e) { await db.exec('reset role'); aserta(e.code === '22023' && /ROL_NO_APLICA/.test(e.hint || ''), JSON.stringify({ c: e.code, h: e.hint })); } }
+    aserta((await chk()).roles_con_nombre_no_secretaria === 0, 'quedó nombre en no secretaria'); });
+  await t('N11 validaciones: sólo nombre, sólo apellido, 61 caracteres, <, >, caracteres de control, usuarios sin id: NOMBRE_INVALIDO/PARAMETRO y no escribe', async () => {
+    const casos = [['Ana', ''], ['', 'Pérez'], ['x'.repeat(61), 'Pérez'], ['Ana', 'y'.repeat(61)], ['<b>Ana</b>', 'Pérez'], ['Ana', 'Pé>rez'], ['An' + String.fromCharCode(7) + 'a', 'Pérez']];
+    for (const [n, a] of casos) { try { await db.exec(`reset role; set role service_role; ${nomb(ids.adm, ids.sec, n, a, r.revision)};`); aserta(false, 'aceptó ' + JSON.stringify([n, a])); } catch (e) { await db.exec('reset role'); aserta(e.code === '22023' && /NOMBRE_INVALIDO/.test(e.hint || ''), JSON.stringify([n.length, a.length, e.code, e.hint])); } }
+    try { await db.exec(`reset role; set role service_role; ${nomb(ids.adm, null, 'Ana', 'Pérez', 1)};`); aserta(false, 'aceptó user null'); } catch (e) { await db.exec('reset role'); aserta(/PARAMETRO/.test(e.hint || ''), 'user null: ' + e.hint); }
+    aserta((await q(`select nombre from public.cardiolink_user_roles where user_id='${ids.sec}'`))[0].nombre === 'Ana María', 'cambió el nombre'); });
+  await t('N12 el actor se revalida en SQL: una secretaria, un médico, un NULL y un usuario inexistente NO pueden escribir (ACTOR_NO_AUTORIZADO, 42501)', async () => {
+    for (const a of [ids.sec, ids.med, null, '99999999-9999-4999-8999-999999999999']) { try { await db.exec(`reset role; set role service_role; ${nomb(a, ids.sec2, 'Zeta', 'Zeta', null)};`); aserta(false, 'aceptó actor ' + a); } catch (e) { await db.exec('reset role'); aserta(e.code === '42501' && /ACTOR_NO_AUTORIZADO/.test(e.hint || ''), JSON.stringify({ a, c: e.code, h: e.hint })); } }
+    // el dueño también puede (owner/admin) y un admin inactivo no
+    const o = await comoServicio(nomb(ids.own, ids.sec2, 'Lucía', 'Gómez', null)); aserta(o.ok, 'owner'); });
+  await t('N13 privilegios: authenticated y anon NO ejecutan la escritura (permission denied); service_role no ejecuta la lectura', async () => {
+    for (const rol of ['authenticated', 'anon']) { const m = await err(() => db.exec(`select set_config('request.jwt.claims','{"sub":"${ids.adm}"}',false); set role ${rol}; ${nomb(ids.adm, ids.sec2, 'Zeta', 'Zeta', null)};`)); aserta(sinPrivilegio(m), rol + ': ' + m); }
+    const m2 = await err(() => db.exec(`set role service_role; select public.cardiolink_usuarios_nombres_v1();`)); aserta(sinPrivilegio(m2), 'service_role lectura: ' + m2); });
+  await t('N14 lectura: owner y admin ven los nombres cargados (sólo las filas con nombre); secretaria, médico y anon NO', async () => {
+    for (const u of [ids.adm, ids.own]) { const v = (await comoAuth(u, 'select public.cardiolink_usuarios_nombres_v1() as r'))[0].r; aserta(v.nombres[ids.sec].nombre === 'Ana María' && v.nombres[ids.sec2].apellido === 'Gómez' && Object.keys(v.nombres).length === 2 && !(ids.med in v.nombres), JSON.stringify(v)); }
+    for (const u of [ids.sec, ids.med]) { const m = await err(() => comoAuth(u, 'select public.cardiolink_usuarios_nombres_v1() as r')); aserta(m && /Sin permiso para ver usuarios/.test(m), u + ': ' + m); }
+    const m3 = await err(() => db.exec(`set role anon; select public.cardiolink_usuarios_nombres_v1();`)); aserta(sinPrivilegio(m3), 'anon: ' + m3); });
+  await t('N15 CHECK de tabla: una escritura directa no puede dejar nombre en un médico, ni nombre sin apellido, ni cambiar el rol de una secretaria con nombre', async () => {
+    for (const s of [`update public.cardiolink_user_roles set nombre = 'A', apellido = 'B' where user_id = '${ids.med}'`, `update public.cardiolink_user_roles set nombre = null where user_id = '${ids.sec2}'`,`update public.cardiolink_user_roles set apellido = null where user_id = '${ids.sec}'`, `update public.cardiolink_user_roles set base_role = 'medico' where user_id = '${ids.sec}'`]) {
+      const m = await err(() => db.exec(s)); aserta(m && /cardiolink_user_roles_nombre_ck/.test(m), 'no rechazó: ' + s.slice(0, 80) + ' => ' + m); } });
+  await t('N16 cada cambio real deja EXACTAMENTE un evento cambio_nombre (el trigger de roles no duplica) y la auditoría sigue siendo append-only', async () => {
+    const x = await comoServicio(nomb(ids.adm, ids.sec, 'Ana', 'Pérez', await rev(ids.sec))); aserta(x.cambio, 'cambio'); const e = await eventos(ids.sec); aserta(e.length === 2, 'eventos ' + e.length);
+    const dup = await q(`select count(*)::int c from public.cardiolink_usuarios_eventos_v1 where user_id = '${ids.sec}' and accion in ('cambio_clave','cambio_rol','activar','desactivar','cambio_profesional')`); aserta(dup[0].c === 0, 'el trigger de roles registró un cambio de negocio inexistente');
+    const m = await err(() => db.exec(`update public.cardiolink_usuarios_eventos_v1 set motivo = 'x' where accion = 'cambio_nombre'`)); aserta(m && /append-only/.test(m), String(m)); });
+  await t('N17 borrar el nombre (vacío) vuelve a mostrar el usuario: ambos NULL, con evento', async () => {
+    const x = await comoServicio(nomb(ids.adm, ids.sec, '', '', await rev(ids.sec))); aserta(x.cambio && x.nombre === null && x.apellido === null, JSON.stringify(x)); aserta((await eventos(ids.sec)).length === 3, 'evento'); });
+  await t('N18 el CHECK de auditoría sigue rechazando acciones desconocidas y acepta cambio_nombre', async () => { const m = await err(() => db.exec(`insert into public.cardiolink_usuarios_eventos_v1 (user_id, accion, origen) values ('${ids.sec}', 'accion_inventada', 'sql')`)); aserta(m && /cuev1_accion/.test(m), String(m)); });
+  await t('N19 compatibilidad: activar/desactivar una secretaria con nombre sigue funcionando y conserva nombre y asociaciones; la revisión optimista de estado sigue vigente', async () => {
+    await comoServicio(nomb(ids.adm, ids.sec, 'Ana', 'Pérez', await rev(ids.sec)));
+    const rr = await rev(ids.sec); await db.exec(`reset role; set role service_role;`); const d = (await q(`select public.cardiolink_usuario_estado_v1('${ids.adm}', '${ids.sec}', false, ${rr}, 'prueba') as r`))[0].r; await db.exec('reset role');
+    aserta(d.ok && d.estado === 'desactivada', JSON.stringify(d)); aserta((await q(`select nombre, apellido, active from public.cardiolink_user_roles where user_id='${ids.sec}'`))[0].nombre === 'Ana', 'perdió el nombre');
+    const m = await err(() => comoServicio(nomb(ids.adm, ids.sec, 'Nueva', 'Vieja', rr))); aserta(m && /recargá/.test(m), 'revisión vieja tras el cambio de estado: ' + m); });
+  await t('N20 ROLLBACK: vuelve EXACTAMENTE al estado anterior (sin_nombres, funciones/columnas/constraints idénticos salvo el CHECK de auditoría ampliado) y es re-aplicable', async () => {
+    const evAntesRb = (await q(`select count(*)::int c from public.cardiolink_usuarios_eventos_v1 where accion = 'cambio_nombre'`))[0].c; aserta(evAntesRb >= 4, 'se esperaban eventos previos: ' + evAntesRb); await db.exec(RB); aserta((await chk()).estado === 'sin_nombres', 'estado'); const h = await huella(); aserta(h === huellaAntes, 'huella distinta\n' + h + '\n' + huellaAntes);
+    aserta((await q(`select count(*)::int c from public.cardiolink_usuarios_eventos_v1 where accion = 'cambio_nombre'`))[0].c === evAntesRb, 'la auditoría perdió eventos (debe conservarse)');
+    await db.exec(INCR); aserta((await chk()).estado === 'con_nombres', 'no se pudo re-aplicar'); });
+  await t('N21 rollback repetido o sin aplicar se rechaza', async () => { await db.exec(RB); const m = await err(() => db.exec(RB)); aserta(m && /no está aplicado/.test(m), String(m)); });
+  await t('N22 precondición: sin el Bloque 1 el incremental se NIEGA y no cambia nada', async () => { await base(null); const m = await err(() => db.exec(INCR)); aserta(m && /Bloque 1 no está aplicado/.test(m), String(m)); });
+  await t('N22b ENSAYO REVERSIBLE generado (el mismo que se correrá en STAGING): termina en ENSAYO_NOMBRES_OK y no deja nada (huella idéntica)', async () => {
+    const ENS = await texto(P + 'usuarios_v1_incr_nombres_ensayo_reversible.sql'); await base(MAESTRO); const h0 = await huella();
+    const e = await err(() => db.exec(ENS)); aserta(e && /ENSAYO_NOMBRES_OK/.test(e), 'resultado: ' + (e ? e.slice(0, 400) : 'sin error')); aserta((await huella()) === h0, 'el ensayo dejó cambios'); aserta((await q("select count(*)::int c from auth.users where email like 'qa5n%'"))[0].c === 0, 'residuos'); return e.slice(0, 90); });
+  await t('N22c el ensayo FALLA si el incremental no aplicara el CHECK de rol (mutación del ensayo)', async () => {
+    const ENS = (await texto(P + 'usuarios_v1_incr_nombres_ensayo_reversible.sql')).replace("AND base_role = 'secretaria'\n", '\n'); await base(MAESTRO); const e = await err(() => db.exec(ENS)); aserta(e && !/ENSAYO_NOMBRES_OK/.test(e) && /FALLA|violates|ROL_NO_APLICA/.test(e), 'el ensayo no detectó la mutación: ' + (e && e.slice(0, 160))); });
+  const MUT = [
+    ['la escritura aceptara médicos', "IF r.base_role <> 'secretaria' THEN RAISE EXCEPTION 'El nombre se guarda sólo para secretarías' USING ERRCODE = '22023', HINT = 'ROL_NO_APLICA'; END IF;", '', /N10|CHECK|rol_no_aplica/i],
+    ['la escritura ignorara la revisión', "ELSIF r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '55000', HINT = 'REVISION'; END IF;", 'END IF;', null],
+    ['la carga inicial pudiera pisar un nombre', "IF r.nombre IS NOT NULL OR r.apellido IS NOT NULL THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '55000', HINT = 'REVISION'; END IF;", 'NULL;', null],
+    ['no se revalidara al actor', "IF NOT public.cardiolink_usuarios_actor_ok_v1(p_actor) THEN RAISE EXCEPTION 'Sin permiso para gestionar usuarios' USING ERRCODE = '42501', HINT = 'ACTOR_NO_AUTORIZADO'; END IF;\n  IF p_user_id IS NULL THEN", 'IF p_user_id IS NULL THEN', null],
+    ['authenticated pudiera ejecutar la escritura', 'GRANT EXECUTE ON FUNCTION public.cardiolink_usuario_nombre_v1(uuid, uuid, text, text, integer) TO service_role;', 'GRANT EXECUTE ON FUNCTION public.cardiolink_usuario_nombre_v1(uuid, uuid, text, text, integer) TO service_role, authenticated;', null],
+    ['la lectura no validara owner/admin', "IF NOT public.cardiolink_usuarios_actor_ok_v1(auth.uid()) THEN RAISE EXCEPTION 'Sin permiso para ver usuarios' USING ERRCODE = '42501', HINT = 'ACTOR_NO_AUTORIZADO'; END IF;\n  RETURN jsonb_build_object('generado_en'", "RETURN jsonb_build_object('generado_en'", null],
+    ['no se registrara el evento con la acción correcta', "evento_v1(p_user_id, 'cambio_nombre'", "evento_v1(p_user_id, 'cambio_clave'", null],
+    ['no se normalizaran los espacios del nombre', "regexp_replace(coalesce(p_nombre, ''), '\\s+', ' ', 'g')", "coalesce(p_nombre, '')", null],
+    ['el CHECK permitiera nombre en médicos', "AND base_role = 'secretaria'\n", "\n", null]
+  ];
+  const probar = async (sql) => {                                                  // corre la batería funcional mínima sobre un SQL mutado y devuelve el primer fallo
+    await base(MAESTRO); await fixtures(); try { await db.exec(sql); } catch (e) { try { await db.exec('rollback'); } catch (_e) { /* ok */ } if (/Postcondición|Precondición/.test(String(e.message))) return ['lo detecta el propio SQL: ' + String(e.message).slice(0, 70)]; throw e; }
+    const fallos = [];
+    const intento = async (n, fn) => { try { await fn(); } catch (e) { fallos.push(n + ': ' + String(e.message || e).slice(0, 60)); await db.exec('reset role'); } };
+    await intento('rol', async () => { try { await db.exec(`reset role; set role service_role; ${nomb(ids.adm, ids.med, 'Ana', 'Pérez', null)};`); throw new Error('aceptó médico'); } catch (e) { await db.exec('reset role'); if (/aceptó/.test(e.message) || !/ROL_NO_APLICA/.test(e.hint || '')) throw new Error('el rechazo no fue ROL_NO_APLICA: ' + (e.hint || e.message)); } });
+    await intento('revision', async () => { await comoServicio(nomb(ids.adm, ids.sec, 'Ana', 'Pérez', null)); try { await db.exec(`reset role; set role service_role; ${nomb(ids.adm, ids.sec, 'Otra', 'Persona', 999)};`); throw new Error('ignoró la revisión'); } catch (e) { await db.exec('reset role'); if (/ignoró/.test(e.message)) throw e; } });
+    await intento('inicial', async () => { try { await db.exec(`reset role; set role service_role; ${nomb(ids.adm, ids.sec, 'Pisada', 'Pisada', null)};`); throw new Error('pisó el nombre'); } catch (e) { await db.exec('reset role'); if (/pisó/.test(e.message)) throw e; } });
+    await intento('actor', async () => { try { await db.exec(`reset role; set role service_role; ${nomb(ids.med, ids.sec2, 'Zeta', 'Zeta', null)};`); throw new Error('aceptó actor no autorizado'); } catch (e) { await db.exec('reset role'); if (/aceptó/.test(e.message)) throw e; } });
+    await intento('auth', async () => { const m = await err(() => db.exec(`select set_config('request.jwt.claims','{"sub":"${ids.adm}"}',false); set role authenticated; ${nomb(ids.adm, ids.sec2, 'Zeta', 'Zeta', null)};`)); if (!sinPrivilegio(m)) throw new Error('authenticated ejecutó la escritura'); });
+    await intento('lectura', async () => { const m = await err(() => comoAuth(ids.sec, 'select public.cardiolink_usuarios_nombres_v1() as r')); if (!m || !/Sin permiso/.test(m)) throw new Error('una secretaria pudo leer'); });
+    await intento('auditoria', async () => { await comoServicio(nomb(ids.adm, ids.sec2, 'Lucía', 'Gómez', null)); const e = await eventos(ids.sec2); if (e.length !== 1) throw new Error('sin evento'); });
+    await intento('espacios', async () => { const x = await comoServicio(nomb(ids.adm, ids.sec2, '  Ana   María ', 'Pérez', await rev(ids.sec2))); if (x.nombre !== 'Ana María') throw new Error('no normalizó'); });
+    await intento('check', async () => { const m = await err(() => db.exec(`update public.cardiolink_user_roles set nombre = 'A', apellido = 'B' where user_id = '${ids.med}'`)); if (!m) throw new Error('el CHECK permitió nombre en médico'); });
+    return fallos;
+  };
+  await t('N23 la batería de mutaciones pasa limpia sobre el SQL real (sin falsos positivos)', async () => { const f = await probar(INCR); aserta(f.length === 0, f.join(' | ')); });
+  for (const [desc, de, a] of MUT) {
+    await t('N24 mutación: si ' + desc + ', la batería la DETECTA', async () => {
+      aserta(INCR.split(de).length === 2, 'mutación no aplicable (patrón no único)'); const f = await probar(INCR.replace(de, a)); aserta(f.length > 0, 'la batería NO detectó la mutación'); return f[0]; });
+  }
+} catch (e) { log(false, 'EXCEPCIÓN GENERAL', e.stack || e.message || String(e)); }
+const f = results.filter((r) => !r.ok).length; out.innerHTML += `\n\n<b>${results.length - f}/${results.length} OK · ${f} falla(s)</b>`; window.__done = true;
+</script></body></html>

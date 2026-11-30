@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>QA · Parte B · cierre total de las tablas heredadas · PGlite</title>
+<style>body{font:13px/1.5 system-ui;margin:16px}pre{white-space:pre-wrap}.ok{color:#166534}.fail{color:#b91c1c;font-weight:700}</style></head>
+<body><h2>QA local de la Parte B (cierre total de las cinco tablas heredadas) sobre PostgreSQL real (PGlite)</h2>
+<p>Reproduce el estado verificado en Production (5 tablas vacías, RLS activa, una política abierta TO authenticated, todos los privilegios para anon/authenticated/service_role, FK atenciones→pacientes).</p><pre id="out">cargando…</pre>
+<script type="module">
+import { PGlite } from 'https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.2.17/dist/index.js';
+const out = document.getElementById('out'); const results = []; window.__results = results; window.__done = false;
+const log = (ok, name, extra) => { results.push({ ok, name, extra: extra || '' }); out.innerHTML += `\n<span class="${ok ? 'ok' : 'fail'}">${ok ? 'OK  ' : 'FALLA'}</span> ${name}${extra ? ' — ' + String(extra).slice(0, 240) : ''}`; };
+const texto = async (f) => (await fetch(f + '?' + Date.now())).text();
+const P = '../../docs/propuestas/pending_review_';
+let db; const q = (s) => db.query(s).then((r) => r.rows);
+async function t(n, fn) { try { const r = await fn(); log(true, n, typeof r === 'string' ? r : ''); } catch (e) { log(false, n, e.message || String(e)); } }
+async function err(fn) { try { await fn(); return null; } catch (e) { try { await db.exec('rollback'); } catch (_e) { /* ok */ } try { await db.exec('reset role'); } catch (_e) { /* ok */ } return String(e.message || e); } }
+const aserta = (c, m) => { if (!c) throw new Error('FALLA ' + m); };
+const TABLAS = ['atenciones', 'medicos', 'obras_sociales', 'pacientes', 'prestaciones'];
+const NOM = { atenciones: 'Usuarios logueados pueden usar atenciones', medicos: 'Usuarios logueados pueden usar medicos', obras_sociales: 'Usuarios logueados pueden usar obras sociales', pacientes: 'Usuarios logueados pueden usar pacientes', prestaciones: 'Usuarios logueados pueden usar prestaciones' };
+async function base(tablas) {
+  db = new PGlite(); await db.exec(`create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls; grant usage on schema public to anon, authenticated, service_role;`);
+  for (const n of (tablas || TABLAS)) {
+    await db.exec(`create table public.${n} (id bigserial primary key, dato text); ${n === 'atenciones' ? 'alter table public.atenciones add column paciente_id bigint references public.pacientes(id);' : ''}`.replace(/^/, ''));
+  }
+}
+async function preparar(tablas) {
+  for (const n of (tablas || TABLAS)) await db.exec(`alter table public.${n} enable row level security; grant all on table public.${n} to anon, authenticated, service_role; grant all on sequence public.${n}_id_seq to anon, authenticated, service_role; create policy "${NOM[n]}" on public.${n} as permissive for all to authenticated using (true) with check (true);`);
+}
+async function baseCompleta() { db = new PGlite(); await db.exec(`create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls; grant usage on schema public to anon, authenticated, service_role;`);
+  await db.exec(`create table public.pacientes (id bigserial primary key, dato text); create table public.medicos (id bigserial primary key, dato text); create table public.obras_sociales (id bigserial primary key, dato text); create table public.prestaciones (id bigserial primary key, dato text); create table public.atenciones (id bigserial primary key, dato text, paciente_id bigint references public.pacientes(id));`); await preparar(); }
+const como = async (rol, sql) => { await db.exec(`reset role; set role ${rol};`); try { return await q(sql); } finally { await db.exec('reset role;'); } };
+const acl = () => q(`select c.relname, coalesce((select string_agg(coalesce(nullif(g.grantee::regrole::text,'-'),'PUBLIC') || ':' || g.privilege_type, ',' order by g.grantee::regrole::text, g.privilege_type) from aclexplode(c.relacl) g), '') a from pg_class c where c.relnamespace='public'::regnamespace and c.relkind='r' order by 1`).then((r) => JSON.stringify(r));   // ACL normalizada (el orden de los GRANT no importa)
+const pol = () => q(`select polrelid::regclass::text t, polname, polcmd, polpermissive, polroles::text, pg_get_expr(polqual, polrelid) u, pg_get_expr(polwithcheck, polrelid) c from pg_policy order by 1,2`).then((r) => JSON.stringify(r));
+const denegado = (m) => m && /permission denied/i.test(m);
+try {
+  const INCR = await texto(P + 'padron_acceso_rol_v1_b_legacy_cierre_total.sql'), RB = await texto(P + 'padron_acceso_rol_v1_b_legacy_cierre_total_rollback.sql');
+  await baseCompleta(); const acl0 = await acl(), pol0 = await pol();
+  await t('P0 DIAGNÓSTICO (antes): cualquier sesión autenticada (sin consultar rol) escribe y lee en las 5 tablas; anon tiene privilegios pero la RLS lo frena', async () => {
+    for (const n of TABLAS) { await como('authenticated', `insert into public.${n} (dato) values ('x')`); aserta((await como('authenticated', `select count(*)::int c from public.${n}`))[0].c === 1, n); await db.exec(`delete from public.${n}`); }
+    const a = await como('anon', 'select count(*)::int c from public.medicos'); aserta(a[0].c === 0, 'anon ve filas'); });
+  await t('P1 aplicar: sin errores; authenticated y anon sin acceso (permission denied) a las 5 tablas; service_role conserva lectura y escritura', async () => {
+    await db.exec(INCR);
+    for (const n of TABLAS) { for (const rol of ['authenticated', 'anon']) { const m1 = await err(() => como(rol, `select 1 from public.${n}`)); const m2 = await err(() => como(rol, `insert into public.${n} (dato) values ('x')`)); aserta(denegado(m1) && denegado(m2), `${rol}/${n}: ${m1}|${m2}`); }
+      await como('service_role', `insert into public.${n} (dato) values ('svc')`); aserta((await como('service_role', `select count(*)::int c from public.${n}`))[0].c === 1, 'service_role ' + n); await db.exec(`delete from public.${n}`); } });
+  await t('P2 RLS sigue activa y no forzada, sin políticas; no se borró ninguna tabla, índice ni la FK atenciones→pacientes', async () => {
+    const r = await q(`select c.relname, c.relrowsecurity, c.relforcerowsecurity, (select count(*) from pg_policy p where p.polrelid = c.oid)::int pol from pg_class c where relnamespace='public'::regnamespace and relkind='r' order by 1`); aserta(r.length === 5 && r.every((x) => x.relrowsecurity && !x.relforcerowsecurity && x.pol === 0), JSON.stringify(r));
+    aserta((await q(`select count(*)::int c from pg_constraint where contype = 'f' and conrelid = 'public.atenciones'::regclass`))[0].c === 1, 'FK'); });
+  await t('P3 re-aplicar se rechaza ("ya está aplicado") y no cambia nada', async () => { const a = await acl(); const m = await err(() => db.exec(INCR)); aserta(m && /ya está aplicado/.test(m), String(m)); aserta((await acl()) === a, 'cambió'); });
+  await t('P4 ROLLBACK EXACTO: privilegios y política original idénticos a los de antes (ACL y política); authenticated vuelve a escribir; rollback repetido se rechaza; re-aplicable', async () => {
+    await db.exec(RB); aserta((await pol()) === pol0, 'política distinta\n' + (await pol()) + '\n' + pol0); aserta((await acl()) === acl0, 'ACL distinta\n' + (await acl()) + '\n' + acl0);
+    await como('authenticated', `insert into public.medicos (dato) values ('x')`); await db.exec('delete from public.medicos'); const m = await err(() => db.exec(RB)); aserta(m && /no está aplicado/.test(m), String(m)); await db.exec(INCR); await db.exec(RB); });
+  await t('P5 PRECONDICIÓN: si una tabla ya tiene datos el script ABORTA sin tocar nada (ni políticas ni privilegios)', async () => {
+    await como('service_role', `insert into public.medicos (dato) values ('dato real')`); const a = await acl(), p = await pol(); const m = await err(() => db.exec(INCR)); aserta(m && /ya no está vacía/.test(m), String(m)); aserta((await acl()) === a && (await pol()) === p, 'cambió algo'); await db.exec('delete from public.medicos'); });
+  await t('P6 PRECONDICIÓN: si la política difiere de la esperada o hay políticas extra, ABORTA sin tocar nada', async () => {
+    await db.exec(`create policy extra on public.prestaciones for select to authenticated using (true)`); const a = await acl(); const m = await err(() => db.exec(INCR)); aserta(m && /exactamente 1 política/.test(m), String(m)); aserta((await acl()) === a, 'cambió'); await db.exec('drop policy extra on public.prestaciones');
+    await db.exec(`alter policy "Usuarios logueados pueden usar obras sociales" on public.obras_sociales using (false)`); const m2 = await err(() => db.exec(INCR)); aserta(m2 && /no es la esperada/.test(m2), String(m2)); await db.exec(`alter policy "Usuarios logueados pueden usar obras sociales" on public.obras_sociales using (true)`); });
+  await t('P7 un entorno SIN estas tablas (STAGING): no hace nada y lo avisa; el rollback tampoco', async () => { db = new PGlite(); await db.exec(`create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls;`); const e1 = await err(() => db.exec(INCR)); const e2 = await err(() => db.exec(RB)); aserta(!e1 && !e2, String(e1) + String(e2)); });
+  await t('P8 efecto sobre las tablas del sistema: no toca ninguna otra tabla ni política (se prueba con una tabla "cardiolink_pacientes" de control)', async () => {
+    await baseCompleta(); await db.exec(`create table public.cardiolink_pacientes (id text primary key); alter table public.cardiolink_pacientes enable row level security; grant all on public.cardiolink_pacientes to authenticated; create policy cp on public.cardiolink_pacientes for all to authenticated using (true) with check (true);`);
+    const a = (await q(`select coalesce(relacl::text,'') a from pg_class where relname='cardiolink_pacientes'`))[0].a, p = (await q(`select count(*)::int c from pg_policy where polrelid = 'public.cardiolink_pacientes'::regclass`))[0].c; await db.exec(INCR);
+    aserta((await q(`select coalesce(relacl::text,'') a from pg_class where relname='cardiolink_pacientes'`))[0].a === a && (await q(`select count(*)::int c from pg_policy where polrelid = 'public.cardiolink_pacientes'::regclass`))[0].c === p, 'tocó la tabla de control'); });
+  const MUT = [
+    ['no se quitara la política abierta', "EXECUTE format('DROP POLICY %I ON public.%I', v_old, v_t);", "NULL;", 'P1'],
+    ['no se revocaran los privilegios (sólo se quitara la política)', "EXECUTE format('REVOKE ALL ON TABLE public.%I FROM anon, authenticated', v_t);", "NULL;", 'P1'],
+    ['no se exigiera tabla vacía', "IF v_filas <> 0 THEN", "IF false THEN", 'P5'],
+    ['se revocara también a service_role', "FROM anon, authenticated', v_t);", "FROM anon, authenticated, service_role', v_t);", 'P1'],
+    ['el rollback no devolviera los privilegios', "EXECUTE format('GRANT ALL ON TABLE public.%I TO anon, authenticated', v_t);", "NULL;", 'P4']
+  ];
+  for (const [d, de, a, quien] of MUT) await t('P9 mutación: si ' + d + ', la prueba ' + quien + ' la DETECTA', async () => {
+    const src = quien === 'P4' ? RB : INCR; aserta(src.split(de).length === 2, 'mutación no aplicable'); await baseCompleta(); const acl1 = await acl(), pol1 = await pol(); let detectada = false;
+    if (quien === 'P4') { await db.exec(INCR); await db.exec(src.replace(de, a)); detectada = (await acl()) !== acl1 || (await pol()) !== pol1; }
+    else if (quien === 'P5') { await como('service_role', `insert into public.medicos (dato) values ('dato')`); const m = await err(() => db.exec(src.replace(de, a))); detectada = !m || !/ya no está vacía/.test(m); }
+    else { const m = await err(() => db.exec(src.replace(de, a))); if (m) detectada = true; else { for (const n of TABLAS) { const m1 = await err(() => como('authenticated', `select 1 from public.${n}`)); if (!denegado(m1)) detectada = true; } if (!detectada) { const sv = await err(() => como('service_role', 'select 1 from public.medicos')); if (sv) detectada = true; } } }
+    aserta(detectada, 'NO detectada'); });
+} catch (e) { log(false, 'EXCEPCIÓN GENERAL', e.stack || e.message || String(e)); }
+const f = results.filter((r) => !r.ok).length; out.innerHTML += `\n\n<b>${results.length - f}/${results.length} OK · ${f} falla(s)</b>`; window.__done = true;
+</script></body></html>

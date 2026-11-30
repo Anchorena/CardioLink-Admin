@@ -174,6 +174,23 @@ function rolLocalPerfilV1(x){
   const rolConfigurado=(data.roles||[]).find(r=>r.id===rolId);
   return rolConfigurado?.baseRole||x.baseRole||x.rol||'';
 }
+// Bloque 4: perfil reconocible para cuentas gestionadas que NO tienen entrada en config.usuarios. Sale de la identidad que confirma el servidor (rol backend, professional_id,
+// nombre del catálogo); no escribe config.usuarios ni concede permisos (esos siguen saliendo de rolBaseUsuarioActual() / el backend). Sin rol backend confirmado: null (perfil mínimo).
+// Fail-closed (se conserva lo que fijan tests/perfil-medico-professional-id-v1.js): para un MÉDICO sólo se arma cuando el profesional existe en el catálogo, no es el del dueño
+// y NINGUNA entrada heredada lo referencia (si hay una —activa, inactiva o de otro rol— manda la configuración heredada: sin coincidencia válida, perfil mínimo).
+function perfilDesdeServidorV1(user){
+  const PI=(typeof window!=='undefined'&&window.CardioLinkPrimerIngresoV1)||null;
+  if(!PI||typeof PI.perfilServidor!=='function'||!usuarioSupabase||backendRolCargado!==true) return null;
+  let pid=String(backendPendientesIdentidadV1?.professional_id||'').trim(),prof=null;
+  if(esMedicoBackendV1()){
+    const P=normalizarProfesionalIdV1(pid);
+    prof=(data.profesionales||[]).find(x=>normalizarProfesionalIdV1(x&&x.id)===P)||null;
+    if(!P||!prof||P==='matias'||(data.usuarios||[]).some(x=>x&&normalizarProfesionalIdV1(x.profesionalId)===P)) return null;
+    pid=String(prof.id);   // id canónico del catálogo
+  }
+  return PI.perfilServidor({user,login:(esMedicoBackendV1()&&backendMensajeriaV1?.login)||user,esMedico:esMedicoBackendV1(),esAdminOwner:backendEsAdminOwner===true,professionalId:pid,
+    nombreMedico:esMedicoBackendV1()?nombreVisibleBackendV1():'',nombreProfesional:nombreProfesionalPorIdV1(pid),especialidad:(prof&&(prof.area||''))||''});
+}
 function perfilUsuarioActual(){
   asegurarUsuariosConfig();
   const user = usuarioActualNombreCorto();
@@ -208,6 +225,7 @@ function perfilUsuarioActual(){
       ||{id:'backend_secretaria',usuario:user,nombre:'Secretaría',rol:'secretaria',profesionalId:'',especialidad:'Administración',activo:true};
   }
   // Si no se reconoce el usuario, entra con permisos mínimos. No cae en Matías para evitar exposición de caja/reportes.
+  if(!u) u=perfilDesdeServidorV1(user);
   if(!u) u={id:'usr_sin_config',usuario:(esMedicoBackendV1()&&backendMensajeriaV1?.login)||user,nombre:(esMedicoBackendV1()&&(nombreVisibleBackendV1()||nombreProfesionalPorIdV1(backendPendientesIdentidadV1.professional_id)))||user||'Usuario sin configurar',rol:'sin_configurar',profesionalId:'',especialidad:'Perfil no configurado',activo:true};
   usuarioPerfilActual=u;
   return u;
@@ -972,12 +990,33 @@ async function loginSupabase() {
   const { data: sessionData } = await supabaseClient.auth.getSession();
 
   if (sessionData?.session?.user) {
-    usuarioSupabase = sessionData.session.user;
-    console.log("Usuario Supabase ya logueado:", usuarioSupabase.email);
-    return true;
+    // Bloque 4: antes de cargar nada, el SERVIDOR confirma que la cuenta puede entrar (cambio de contraseña pendiente, temporal vencida, desactivada, sesión revocada).
+    // usuarioSupabase se asigna recién tras esa confirmación (la carga clínica automática espera a esa variable).
+    const usuarioSesion = sessionData.session.user;
+    const verif = await verificarPrimerIngresoV1(usuarioSesion.email);
+    if (verif.ok) {
+      usuarioSupabase = usuarioSesion;
+      try { if (verif.password) await window.cardiolinkSeguridadLocalV1?.recordarPassword(verif.password); } catch (e) { /* sin sellado en esta sesión */ }
+      return true;
+    }
+    try { await supabaseClient.auth.signOut({ scope: 'local' }); } catch (e) { /* sesión ya cerrada */ }
+    const pantallaIngreso = mostrarPantallaLogin();
+    const cajaError = document.getElementById("loginError");
+    if (cajaError && verif.mensaje) cajaError.textContent = verif.mensaje;
+    return pantallaIngreso;
   }
 
   return mostrarPantallaLogin();
+}
+
+// Bloque 4 · Primer ingreso. Verificación de la cuenta con el servidor antes de habilitar la aplicación (módulo cardiolink-primer-ingreso-v1.js, cargado antes de app.js).
+// { ok:true, password? } habilita; { ok:false, mensaje } NO habilita (quien llama cierra la sesión local y vuelve al ingreso). Con el módulo ausente se conserva el
+// comportamiento anterior: la cuenta pendiente sigue sin acceso a datos por RLS en el servidor.
+async function verificarPrimerIngresoV1(email) {
+  const PI = window.CardioLinkPrimerIngresoV1;
+  if (!PI || typeof PI.verificar !== 'function') { console.warn('Primer ingreso: módulo no cargado'); return { ok: true, omitido: true }; }
+  try { return await PI.verificar(supabaseClient, { email: email || (usuarioSupabase && usuarioSupabase.email) || '' }); }
+  catch (e) { return { ok: false, motivo: 'error', mensaje: 'No se pudo verificar tu cuenta. Reintentá.' }; }
 }
 
 function mostrarPantallaLogin() {
@@ -1215,8 +1254,19 @@ function mostrarPantallaLogin() {
         return;
       }
 
+      // Bloque 4: el servidor confirma el estado de la cuenta ANTES de habilitar la aplicación; con cambio obligatorio pendiente se pide la contraseña nueva.
+      // usuarioSupabase se asigna recién cuando la verificación termina bien: la carga clínica automática (listo410 y similares) espera a esa variable.
+      const botonEntrar = document.getElementById("btnLoginCardioLink"); if (botonEntrar) botonEntrar.disabled = true;
+      const verif = await verificarPrimerIngresoV1(data.user && data.user.email);
+      if (botonEntrar) botonEntrar.disabled = false;
+      if (!verif.ok) {
+        try { await supabaseClient.auth.signOut({ scope: 'local' }); } catch (e) { /* sesión ya cerrada */ }
+        document.getElementById("loginPassword").value = "";
+        errorBox.textContent = verif.mensaje || "No se pudo verificar tu cuenta.";
+        return;
+      }
       usuarioSupabase = data.user;
-      try { await window.cardiolinkSeguridadLocalV1?.recordarPassword(password); } catch (e) { /* sin sellado en esta sesión */ }   // sólo la clave derivada, en memoria; la contraseña no se guarda
+      try { await window.cardiolinkSeguridadLocalV1?.recordarPassword(verif.password || password); } catch (e) { /* sin sellado en esta sesión */ }   // sólo la clave derivada, en memoria; la contraseña no se guarda
 
       overlay.remove();
       const loginStyle = document.getElementById("loginStyle");
@@ -4066,7 +4116,15 @@ function renderUsuariosConfig(){
     profSel.innerHTML='<option value="">Sin profesional asociado</option>'+(data.profesionales||[]).filter(p=>p.id!=='general').map(p=>`<option value="${p.id}">${escapeHtml(p.nombre)}</option>`).join('');
   }
 }
+// Bloque 4: el alta/edición heredada de usuarios (config.usuarios) está NEUTRALIZADA. Las cuentas se administran en Configuración › Usuarios y permisos. Para reactivarla en una
+// emergencia basta con poner esta constante en true (el código original sigue debajo, intacto). La lectura de data.usuarios y todas sus dependencias no cambian.
+const ALTA_USUARIO_LEGACY_HABILITADA=false;
+function avisarAltaLegacyNeutralizadaV1(){
+  const msg='El alta de usuarios se hace ahora en Configuración › Usuarios y permisos. Esta lista heredada es de sólo lectura.';
+  const nodo=document.getElementById('legadoUsuariosAvisoV1'); if(nodo){ nodo.textContent=msg; nodo.hidden=false; } else alert(msg);
+}
 function agregarUsuarioSistema(){
+  if(!ALTA_USUARIO_LEGACY_HABILITADA){ avisarAltaLegacyNeutralizadaV1(); return; }
   if(!exigirConfigAdministrativa('Tu perfil no puede crear usuarios ni modificar permisos.'))return;
   asegurarUsuariosConfig();
   const usuario=usuarioLoginCorto($('usrUsuario')?.value||'');
@@ -4105,6 +4163,7 @@ function agregarUsuarioSistema(){
   alert('Usuario interno creado. Recordá: el usuario también debe existir en Supabase Auth con el mismo nombre antes de @cardiolink.local.');
 }
 function limpiarUsuariosDuplicados(){
+  if(!ALTA_USUARIO_LEGACY_HABILITADA){ avisarAltaLegacyNeutralizadaV1(); return; }
   if(!exigirConfigAdministrativa('Tu perfil no puede depurar usuarios ni permisos.'))return;
   asegurarUsuariosConfig();
   saveConfig();
@@ -10076,6 +10135,7 @@ try{Object.assign(window,{editarAtencion,eliminarAtencion,guardarEdicion,cancela
     document.querySelectorAll('[data-edit-user3101]').forEach(x=>x.classList.remove('selected-user-3101'));
   }
   function loadUserForm3101(id){
+    if(!ALTA_USUARIO_LEGACY_HABILITADA){ avisarAltaLegacyNeutralizadaV1(); return; }   // Bloque 4: edición heredada neutralizada (lista de sólo lectura)
     if(!exigirConfigAdministrativa('Tu perfil no puede consultar usuarios ni permisos.'))return;
     const u=(data.usuarios||[]).find(x=>String(x.id)===String(id));if(!u)return;
     editingUserId3101=String(u.id);

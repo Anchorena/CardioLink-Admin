@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>QA · admin-users · Gestión de usuarios V1 · Bloque 2</title>
+<style>body{font:13px/1.5 system-ui;margin:16px}pre{white-space:pre-wrap}.ok{color:#166534}.fail{color:#b91c1c;font-weight:700}</style></head>
+<body><h2>QA · Edge Function admin-users (lógica real + PostgreSQL real vía PGlite + Auth simulado)</h2><pre id="out">cargando…</pre>
+<script type="module">
+import { PGlite } from 'https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.2.17/dist/index.js';
+import { crearEntorno } from './admin-users-entorno.mjs';
+import { correr } from './admin-users-casos.mjs';
+import { nombres } from './admin-users-casos-nombres.mjs';
+const out = document.getElementById('out'); const results = []; window.__results = results; window.__done = false;
+const reg = (ok, name, extra) => { results.push({ ok, name, extra: extra || '' }); out.innerHTML += `\n<span class="${ok ? 'ok' : 'fail'}">${ok ? 'OK  ' : 'FALLA'}</span> ${name}${extra ? ' — ' + String(extra).slice(0, 400) : ''}`; };
+const texto = async (f) => (await fetch(f + '?' + Date.now())).text();
+try {
+  const ent = await crearEntorno({ PGlite, texto, P: '../../docs/propuestas/pending_review_' });
+  const archivos = { index: await texto('../../supabase/functions/admin-users/index.ts'), core: await texto('../../supabase/functions/admin-users/core.mjs'), config: await texto('../../supabase/config.toml') };
+  const entLease = await crearEntorno({ PGlite, texto, P: '../../docs/propuestas/pending_review_', lease: true });
+  const entSes = await crearEntorno({ PGlite, texto, P: '../../docs/propuestas/pending_review_', sesiones: true });
+  await correr(ent, reg, undefined, archivos, entLease, entSes);
+  const entNom = await crearEntorno({ PGlite, texto, P: '../../docs/propuestas/pending_review_', nombres: true });
+  const entSinNom = await crearEntorno({ PGlite, texto, P: '../../docs/propuestas/pending_review_' });
+  await nombres(entNom, reg, entSinNom);
+} catch (e) { reg(false, 'EXCEPCIÓN GENERAL', e.stack || e.message || String(e)); }
+const fallas = results.filter((r) => !r.ok).length;
+out.innerHTML += `\n\n<b>${results.length - fallas}/${results.length} OK · ${fallas} falla(s)</b>`; window.__done = true;
+</script></body></html>

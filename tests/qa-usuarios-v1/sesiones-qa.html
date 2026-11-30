@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>QA · seguridad de sesiones (propuesta definitiva) · Gestión de usuarios V1</title>
+<style>body{font:13px/1.5 system-ui;margin:16px}pre{white-space:pre-wrap}.ok{color:#166534}.fail{color:#b91c1c;font-weight:700}</style></head>
+<body><h2>Seguridad de sesiones (PROPUESTA definitiva) · PostgreSQL real vía PGlite</h2>
+<p>Prueba el componente 1 (tabla, disparadores, funciones), el componente 3 (política restrictiva sobre un storage.objects de PRUEBA), los rollbacks independientes y 8 mutaciones. El gancho db-pre-request de PostgREST y el storage.objects real sólo se prueban en STAGING (plan 2B).</p><pre id="out">cargando…</pre>
+<script type="module">
+import { PGlite } from 'https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.2.17/dist/index.js';
+import { crearEntorno } from './admin-users-entorno.mjs';
+const out = document.getElementById('out'); const results = []; window.__results = results; window.__done = false;
+const log = (ok, name, extra) => { results.push({ ok, name, extra: extra || '' }); out.innerHTML += `\n<span class="${ok ? 'ok' : 'fail'}">${ok ? 'OK  ' : 'FALLA'}</span> ${name}${extra ? ' — ' + String(extra).slice(0, 300) : ''}`; };
+const texto = async (f) => (await fetch(f + '?' + Date.now())).text();
+const P = '../../docs/propuestas/pending_review_';
+const aserta = (c, m) => { if (!c) throw new Error('FALLA ' + m); };
+async function t(n, fn) { try { const r = await fn(); log(true, n, typeof r === 'string' ? r : ''); } catch (e) { log(false, n, e.message || String(e)); } }
+const SQL = { base: await texto(P + 'usuarios_v1_sesiones_PROPUESTA.sql'), rb: await texto(P + 'usuarios_v1_sesiones_PROPUESTA_rollback.sql'), stg: await texto(P + 'usuarios_v1_sesiones_PROPUESTA_storage.sql'),
+  stgRb: await texto(P + 'usuarios_v1_sesiones_PROPUESTA_storage_rollback.sql'), ganchoRb: await texto(P + 'usuarios_v1_sesiones_PROPUESTA_gancho_rollback.sql'), activar: await texto(P + 'usuarios_v1_sesiones_PROPUESTA_activar.sql') };
+const iatAhora = () => Math.floor(Date.now() / 1000);
+
+// ---- utilidades sobre un entorno (Bloque 1 aplicado + Auth simulado) ----
+function utilidades(ent) {
+  const db = ent.db; const q = (s) => ent.q(s);
+  const claims = (uid, sid, extra = {}) => JSON.stringify({ sub: uid, role: 'authenticated', ...(sid === null ? {} : { session_id: sid }), iat: iatAhora(), ...extra });
+  const vigente = async (cl, rol = null) => { await db.exec('reset role;'); await db.query(`select set_config('request.jwt.claims', ${cl === null ? "''" : "'" + String(cl).replace(/'/g, "''") + "'"}, false)`);
+    const r = rol || (cl && /"role":"(\w+)"/.exec(cl) ? RegExp.$1 : 'authenticated'); await db.exec(`set role ${r};`);
+    try { return (await db.query('select public.cardiolink_usuarios_token_vigente_v1() as v')).rows[0].v === true; } finally { await db.exec('reset role;'); await db.query("select set_config('request.jwt.claims', '', false)"); } };
+  const guard = async (cl) => { await db.exec('reset role;'); await db.query(`select set_config('request.jwt.claims', '${cl.replace(/'/g, "''")}', false)`); await db.exec('set role authenticated;');
+    try { await db.query('select public.cardiolink_usuarios_guard_token_v1()'); return null; } catch (e) { return { code: e.code, hint: e.hint }; } finally { await db.exec('reset role;'); await db.query("select set_config('request.jwt.claims', '', false)"); } };
+  const desde = async (uid) => (await q(`select tokens_desde d, extract(epoch from tokens_desde)::float8 e from public.cardiolink_usuarios_revocaciones_v1 where user_id = '${uid}'`))[0] || null;
+  // sesión de prueba con fecha de creación relativa a `tokens_desde` (segundos)
+  const sesion = async (uid, relDesde) => { const id = crypto.randomUUID(); await db.exec(`insert into auth.sessions (id, user_id, created_at, updated_at) select '${id}', '${uid}', tokens_desde + interval '${relDesde} seconds', now() from public.cardiolink_usuarios_revocaciones_v1 where user_id = '${uid}'`); return id; };
+  const sesionAbs = async (uid, sqlTs) => { const id = crypto.randomUUID(); await db.exec(`insert into auth.sessions (id, user_id, created_at, updated_at) values ('${id}', '${uid}', ${sqlTs}, now())`); return id; };
+  return { db, q, claims, vigente, guard, desde, sesion, sesionAbs };
+}
+// ---- verificación mínima (la usan las mutaciones): devuelve la lista de defensas que FALLAN ----
+async function verificar(SQLx) {
+  const ent = await crearEntorno({ PGlite, texto, P }); const u = utilidades(ent); const fallos = [];
+  await ent.db.exec(SQLx.base);
+  if (SQLx.stg) { await ent.db.exec(`create schema storage; create table storage.objects (id serial primary key, bucket_id text not null, name text not null); alter table storage.objects enable row level security; grant usage on schema storage to authenticated; grant select, insert, update, delete on storage.objects to authenticated; grant usage, select on sequence storage.objects_id_seq to authenticated;
+    create policy p_sel on storage.objects for select to authenticated using (true); create policy p_ins on storage.objects for insert to authenticated with check (true); insert into storage.objects (bucket_id, name) values ('b', 'x');`); await ent.db.exec(SQLx.stg); }
+  const adm = await ent.cuentaConRol('qa5_adm', 'admin'); const sa = (await ent.login(adm.email, adm.password)).accessToken;
+  const m = await ent.cuentaConRol('qa5_m', 'secretaria'); const sana = await ent.cuentaConRol('qa5_sana', 'secretaria'); const otra = await ent.cuentaConRol('qa5_otra', 'secretaria');
+  const sAnt = await ent.login(m.email, m.password);                                    // sesión anterior viva (la que se renovaría)
+  const cerrada = await ent.login(m.email, m.password); await u.q(`delete from auth.sessions where id = '${cerrada.sessionId}'`);   // sesión cerrada: el token queda, la fila no
+  const r1 = await ent.llamar(sa, { accion: 'cambiar_estado', user_id: m.id, activo: false, revision: (await ent.rol(m.id)).revision }); if (r1.status !== 200) fallos.push('preparación');
+  await ent.llamar(sa, { accion: 'cambiar_estado', user_id: m.id, activo: true, revision: (await ent.rol(m.id)).revision });
+  const d = await u.desde(m.id); if (!d) { fallos.push('desactivar no revoca'); } else {
+    const nueva = await u.sesion(m.id, 1); const otraAjena = await u.sesionAbs(otra.id, "now() + interval '1 hour'");
+    if (await u.vigente(u.claims(m.id, sAnt.sessionId, { iat: iatAhora() + 3600 }))) fallos.push('la RENOVACIÓN de una sesión anterior evita el control');
+    if (await u.vigente(u.claims(m.id, cerrada.sessionId))) fallos.push('un token de sesión CERRADA recupera acceso');
+    { const nn = await u.sesion(m.id, 30); await u.q(`update auth.sessions set created_at = NULL where id = '${nn}'`); if (await u.vigente(u.claims(m.id, nn))) fallos.push('un NULL inesperado (created_at nulo) habilita el acceso'); }
+    const gc = await u.guard(u.claims(m.id, cerrada.sessionId)); if (!gc || gc.code !== 'PT401') fallos.push('el gancho NO rechaza un token de sesión CERRADA (resultado NULL tratado como vigente)');
+    if (!(await u.vigente(u.claims(m.id, nueva)))) fallos.push('un ingreso legítimo posterior NO pasa');
+    if (await u.vigente(u.claims(m.id, otraAjena))) fallos.push('una sesión de OTRA cuenta valida el token');
+    if (await u.vigente(u.claims(m.id, null))) fallos.push('un token sin session_id de una cuenta revocada pasa');
+    const venc = await u.sesion(m.id, 20); await u.q(`update auth.sessions set not_after = now() - interval '1 second' where id = '${venc}'`); if (await u.vigente(u.claims(m.id, venc))) fallos.push('una sesión VENCIDA pasa');
+  }
+  if (!(await u.vigente(u.claims(sana.id, null)))) fallos.push('una cuenta SIN revocación se ve afectada');
+  const al = await ent.llamar(sa, { accion: 'crear_usuario', solicitud_id: crypto.randomUUID(), usuario: 'qa5_nueva', rol: 'secretaria' }); const nuevo = al.body && al.body.user_id; if (nuevo && await u.desde(nuevo)) fallos.push('una cuenta NUEVA (sin ingresos) quedó revocada');
+  if (await u.vigente(null, 'authenticated')) fallos.push('authenticated SIN claims se permite');
+  { const nv = await u.sesion(m.id, 40); await ent.db.exec('alter table public.cardiolink_usuarios_revocaciones_v1 rename to cardiolink_usuarios_revocaciones_v1_x'); let ok1; try { ok1 = await u.vigente(u.claims(m.id, nv)); } finally { await ent.db.exec('alter table public.cardiolink_usuarios_revocaciones_v1_x rename to cardiolink_usuarios_revocaciones_v1'); } if (ok1) fallos.push('un error interno del control HABILITA el acceso (falla abierta)'); }
+  if (SQLx.stg) { const s2 = await u.sesion(m.id, 1); const A = async (cl, sql) => { await ent.db.exec('reset role;'); await ent.db.query(`select set_config('request.jwt.claims', '${cl.replace(/'/g, "''")}', false)`); await ent.db.exec('set role authenticated;'); try { return (await ent.db.query(sql)).rows; } catch (e) { return 'ERR'; } finally { await ent.db.exec('reset role;'); } };
+    const v = await A(u.claims(m.id, cerrada.sessionId), 'select count(*)::int c from storage.objects'); if (!(Array.isArray(v) && v[0].c === 0)) fallos.push('Storage: el token anterior sigue viendo objetos');
+    const n2 = await A(u.claims(m.id, s2), 'select count(*)::int c from storage.objects'); if (!(Array.isArray(n2) && n2[0].c === 1)) fallos.push('Storage: el token vigente no ve objetos'); }
+  return fallos;
+}
+
+try {
+  const ent = await crearEntorno({ PGlite, texto, P }); const u = utilidades(ent); const { db, q, claims, vigente, guard, desde, sesion, sesionAbs } = u;
+  await db.exec('create role authenticator noinherit;');
+  const hashes = () => q(`select (select md5(coalesce(string_agg(oid::regprocedure::text || md5(prosrc), '|' order by oid::regprocedure::text), '')) from pg_proc where pronamespace = 'public'::regnamespace and proname not like 'cardiolink\\_usuario%' and proname <> 'cardiolink_mi_credencial_v1') f,
+     (select md5(coalesce(string_agg(concat_ws('~', tablename, policyname, cmd, qual, with_check), '|' order by tablename, policyname), '')) from pg_policies where schemaname = 'public') p, (select md5(prosrc) from pg_proc where proname = 'cardiolink_ctx_rol_v1') ctx,
+     (select md5(coalesce(string_agg(oid::regprocedure::text || md5(prosrc), '|' order by oid::regprocedure::text), '')) from pg_proc where pronamespace = 'public'::regnamespace and (proname like 'cardiolink\\_usuario%' or proname = 'cardiolink_mi_credencial_v1') and proname not in ('cardiolink_usuarios_revocar_v1','cardiolink_usuarios_trg_revocar_v1','cardiolink_usuarios_guard_token_v1','cardiolink_usuarios_token_vigente_v1')) modulo`).then((r) => JSON.stringify(r[0]));
+  const antes = await hashes(); const err = async (fn) => { try { await fn(); return null; } catch (e) { try { await db.exec('rollback'); } catch (_e) { /* sin tx */ } return String(e.message || e); } };
+
+  await t('S1 aplicar el componente 1: precondiciones y postcondiciones; NO cambia ninguna función ni política preexistente (incluida cardiolink_ctx_rol_v1) ni las del módulo', async () => { await db.exec(SQL.base); aserta((await hashes()) === antes, 'cambió algo preexistente'); });
+  await t('S2 re-aplicar se rechaza', async () => { const m = await err(() => db.exec(SQL.base)); aserta(m && /ya está aplicada/.test(m), String(m)); });
+  const adm = await ent.cuentaConRol('qa3_adm', 'admin'); const sesAdm = (await ent.login(adm.email, adm.password)).accessToken;
+  const cambiarEstado = async (uid, activo) => ent.llamar(sesAdm, { accion: 'cambiar_estado', user_id: uid, activo, revision: (await ent.rol(uid)).revision });
+
+  await t('S3 A/B/C: A = permitido (cuenta SIN revocación con o sin session_id; anon y service_role fuera de alcance); C = DENEGADO (authenticated sin claims, claims ilegibles, no-objeto, sin sub o sub inválido) — falla CERRADA', async () => {
+    const sana = await ent.cuentaConRol('qa3_sana', 'secretaria');
+    for (const [cl, rol] of [[JSON.stringify({ role: 'anon' }), null], [JSON.stringify({ sub: crypto.randomUUID(), role: 'service_role' }), null], [claims(sana.id, crypto.randomUUID()), null], [claims(sana.id, null), null]]) aserta((await vigente(cl, rol)) === true, 'A: debía permitirse: ' + cl);
+    for (const [cl, rol] of [[null, 'authenticated'], ['', 'authenticated'], ['{no json', 'authenticated'], ['[1,2]', 'authenticated'], ['"texto"', 'authenticated'], [JSON.stringify({ role: 'authenticated' }), null], [JSON.stringify({ role: 'authenticated', sub: 'no-uuid' }), null], [JSON.stringify({ role: 'authenticated', sub: null }), null]]) aserta((await vigente(cl, rol)) === false, 'C: debía DENEGARSE: ' + cl);
+    aserta((await guard(claims(sana.id, null))) === null, 'el gancho no rechaza a una cuenta sin revocación'); const g = await guard(JSON.stringify({ role: 'authenticated', sub: 'no-uuid' })); aserta(g && g.code === 'PT401', 'el gancho rechaza una identidad ilegible: ' + JSON.stringify(g));
+  });
+  await t('S3b C: error interno del control (tabla inaccesible) y NULL inesperado (created_at nulo) DENIEGAN a authenticated y siguen permitiendo anon/service_role; al restaurar vuelve a la normalidad', async () => {
+    const m = await ent.cuentaConRol('qa3_err', 'secretaria'); const sana = await ent.cuentaConRol('qa3_err2', 'secretaria'); const sAnt = await sesionAbs(m.id, "now() - interval '1 hour'");
+    await cambiarEstado(m.id, false); await cambiarEstado(m.id, true); const nueva = await sesion(m.id, 5); aserta(await vigente(claims(m.id, nueva)), 'preparación: la sesión nueva vale');
+    const nulo = await sesion(m.id, 6); await q(`update auth.sessions set created_at = NULL where id = '${nulo}'`); aserta(!(await vigente(claims(m.id, nulo))), 'sesión con created_at NULL (comparación NULL) se deniega');
+    await db.exec('alter table public.cardiolink_usuarios_revocaciones_v1 rename to cardiolink_usuarios_revocaciones_v1_x'); let r = null;
+    try { r = { sana: await vigente(claims(sana.id, null)), m: await vigente(claims(m.id, nueva)), anon: await vigente(JSON.stringify({ role: 'anon' }), null), svc: await vigente(JSON.stringify({ role: 'service_role', sub: m.id }), null), g: await guard(claims(sana.id, null)) }; }
+    finally { await db.exec('alter table public.cardiolink_usuarios_revocaciones_v1_x rename to cardiolink_usuarios_revocaciones_v1'); }
+    aserta(r.sana === false && r.m === false && r.g && r.g.code === 'PT401', 'con el control roto, authenticated se DENIEGA (incluso una cuenta sana): ' + JSON.stringify(r)); aserta(r.anon === true && r.svc === true, 'anon y service_role no dependen del control');
+    aserta((await vigente(claims(sana.id, null))) === true && (await vigente(claims(m.id, nueva))) === true, 'restaurado: vuelve a la normalidad');
+  });
+  await t('S4 con revocación: la sesión ANTERIOR se rechaza (PT401/TOKEN_REVOCADO), la creada en o después de tokens_desde pasa, y fallan: token sin session_id, sesión de otra cuenta, sesión vencida', async () => {
+    const m = await ent.cuentaConRol('qa3_m1', 'secretaria'); const sAnt = await sesionAbs(m.id, "now() - interval '1 hour'"); aserta((await cambiarEstado(m.id, false)).status === 200, 'desactivar'); aserta(!!(await desde(m.id)), 'revocación');
+    const sMargen = await sesion(m.id, -1), sIgual = await sesion(m.id, 0), sPost = await sesion(m.id, 5);
+    const g = await guard(claims(m.id, sAnt)); aserta(g && g.code === 'PT401' && g.hint === 'TOKEN_REVOCADO', 'anterior: ' + JSON.stringify(g));
+    aserta(!(await vigente(claims(m.id, sMargen))), 'creada 1 s ANTES de tokens_desde: rechazada'); aserta(await vigente(claims(m.id, sIgual)) && await vigente(claims(m.id, sPost)), 'en/después: vigente');
+    aserta(!(await vigente(claims(m.id, null))), 'sin session_id'); const ajena = await ent.cuentaConRol('qa3_aj', 'secretaria'); const sAj = await sesionAbs(ajena.id, "now() + interval '1 hour'"); aserta(!(await vigente(claims(m.id, sAj))), 'sesión de otra cuenta');
+    const sVenc = await sesion(m.id, 10); await q(`update auth.sessions set not_after = now() - interval '1 second' where id = '${sVenc}'`); aserta(!(await vigente(claims(m.id, sVenc))), 'sesión vencida');
+  });
+  await t('S5 RENOVACIÓN: la sesión anterior renueva su token (iat nuevo, hasta 1 h adelante) y NO evita el control; el ingreso legítimo posterior sí trabaja', async () => {
+    const m = await ent.cuentaConRol('qa3_m2', 'secretaria'); const sAnt = await sesionAbs(m.id, "now() - interval '2 hours'"); await cambiarEstado(m.id, false); await cambiarEstado(m.id, true);
+    for (const adelanto of [0, 60, 3600]) aserta(!(await vigente(claims(m.id, sAnt, { iat: iatAhora() + adelanto }))), 'iat +' + adelanto + ' s con sesión anterior debe rechazarse');
+    const nueva = await sesion(m.id, 3); aserta(await vigente(claims(m.id, nueva)), 'nuevo ingreso vigente de inmediato (sin esperar horas)');
+  });
+  await t('S6 sesión CERRADA (fila borrada por el restablecimiento) de una cuenta ya reactivada: el token no recupera acceso', async () => {
+    const m = await ent.cuentaConRol('qa3_m3', 'secretaria'); const l = await ent.login(m.email, m.password); await ent.llamar(sesAdm, { accion: 'restablecer_password', user_id: m.id, revision: (await ent.rol(m.id)).revision });
+    const r = (await ent.q(`select count(*)::int c from auth.sessions where user_id = '${m.id}'`))[0].c; aserta(r === 0, 'el restablecimiento cerró todas las sesiones (simulado como Auth)');
+    aserta(!(await vigente(claims(m.id, l.sessionId))), 'token de sesión cerrada rechazado'); return 'sesiones tras restablecer: ' + r;
+  });
+  await t('S7 desactivar (módulo y SQL manual) y restablecer revocan; reactivar NO mueve la fecha; la fecha nunca retrocede', async () => {
+    const m = await ent.cuentaConRol('qa3_m4', 'secretaria'); aserta(!(await desde(m.id)), 'sana: sin revocación'); await cambiarEstado(m.id, false); const a = await desde(m.id); aserta(a, 'desactivar revoca');
+    await cambiarEstado(m.id, true); const b = await desde(m.id); aserta(b.e === a.e, 'reactivar no mueve la fecha');
+    const s = await ent.cuentaConRol('qa3_m5', 'secretaria'); await q(`update public.cardiolink_user_roles set active = false where user_id = '${s.id}'`); aserta(await desde(s.id), 'SQL manual revoca');
+    const r = await ent.cuentaConRol('qa3_m6', 'secretaria'); await ent.llamar(sesAdm, { accion: 'restablecer_password', user_id: r.id, revision: (await ent.rol(r.id)).revision }); aserta(await desde(r.id), 'restablecer revoca');
+    await q(`select public.cardiolink_usuarios_revocar_v1('${m.id}', 'restablecimiento')`); aserta((await desde(m.id)).e >= a.e, 'no retrocede');
+  });
+  await t('S8 cuenta NUEVA (sin ingresos): su primera sesión vale y NO se revoca; incorporación CON cambio forzado de una cuenta que ya ingresó SÍ revoca; sin cambio forzado no', async () => {
+    const a = await ent.llamar(sesAdm, { accion: 'crear_usuario', solicitud_id: crypto.randomUUID(), usuario: 'qa3_nueva', rol: 'secretaria' }); aserta(a.status === 201 && !(await desde(a.body.user_id)), 'alta nueva sin revocación: ' + a.texto);
+    const l = await ent.login(a.body.email, a.body.password_temporal); aserta(await vigente(claims(a.body.user_id, l.sessionId)), 'la primera sesión de una cuenta nueva vale');
+    const pw = 'Clave-Pre-77'; const uid = await ent.cuentaAuth('qa3_pre@cardiolink.local', pw, { creada: '2026-01-01T00:00:00Z', ultimo: '2026-02-01T00:00:00Z' });
+    const f = await ent.llamar(sesAdm, { accion: 'incorporar_cuenta', solicitud_id: crypto.randomUUID(), user_id: uid, email_confirmado: 'qa3_pre@cardiolink.local', rol: 'secretaria', forzar_cambio: true }); aserta(f.status === 200 && (await desde(uid)), 'incorporar con cambio forzado de una cuenta con ingresos revoca: ' + f.texto);
+    const uid2 = await ent.cuentaAuth('qa3_pre2@cardiolink.local', pw, { creada: '2026-01-01T00:00:00Z', ultimo: '2026-02-01T00:00:00Z' }); const g = await ent.llamar(sesAdm, { accion: 'incorporar_cuenta', solicitud_id: crypto.randomUUID(), user_id: uid2, email_confirmado: 'qa3_pre2@cardiolink.local', rol: 'secretaria' }); aserta(g.status === 200 && !(await desde(uid2)), 'sin cambio forzado no revoca');
+  });
+  await t('S9 REQUISITO (flujo completo con Edge simulado): cuenta activa → sesión cerrada → restablecer → ingreso → cambio → ACTIVA de nuevo: el token anterior (sesión cerrada) y el de la sesión previa renovada NO recuperan acceso; el ingreso nuevo trabaja', async () => {
+    const c = await ent.llamar(sesAdm, { accion: 'crear_usuario', solicitud_id: crypto.randomUUID(), usuario: 'qa3_req', rol: 'secretaria' }); const l = await ent.login(c.body.email, c.body.password_temporal);
+    const k = await ent.llamar(l.accessToken, { accion: 'cambiar_password_obligatorio', password_nueva: 'Nueva-Clave-2026x' }); aserta(k.status === 200, k.texto); const uid = c.body.user_id;
+    const viejaViva = await ent.login(c.body.email, 'Nueva-Clave-2026x'); const viejaCerrada = await ent.login(c.body.email, 'Nueva-Clave-2026x'); await q(`delete from auth.sessions where id = '${viejaCerrada.sessionId}'`); ent.sessions.delete(viejaCerrada.sessionId);
+    const rs = await ent.llamar(sesAdm, { accion: 'restablecer_password', user_id: uid, revision: (await ent.rol(uid)).revision }); aserta(rs.status === 200, rs.texto); aserta(!!(await desde(uid)), 'revocación registrada');
+    const l2 = await ent.login(c.body.email, rs.body.password_temporal); await q(`update auth.sessions set created_at = (select tokens_desde + interval '3 seconds' from public.cardiolink_usuarios_revocaciones_v1 where user_id = '${uid}') where id = '${l2.sessionId}'`);   // ingreso ≥ margen después del restablecimiento
+    const k2 = await ent.llamar(l2.accessToken, { accion: 'cambiar_password_obligatorio', password_nueva: 'Otra-Clave-2026y' }); aserta(k2.status === 200 && await ent.ctxRol(uid) === 'secretaria', 'activa de nuevo: ' + k2.texto);
+    aserta(!(await vigente(claims(uid, viejaCerrada.sessionId))), 'sesión CERRADA anterior: rechazada con la cuenta ACTIVA'); aserta(!(await vigente(claims(uid, viejaCerrada.sessionId, { iat: iatAhora() + 3000 }))), 'ni con iat nuevo');
+    aserta(await vigente(claims(uid, l2.sessionId)), 'el nuevo ingreso (sesión posterior al restablecimiento) trabaja');
+  });
+  await t('S10 privilegios: los clientes no leen ni escriben la tabla ni llaman a las funciones internas; sí ejecutan token_vigente y guard; PUBLIC nada', async () => {
+    const f = (fn, r) => q(`select has_function_privilege('${r}', '${fn}', 'EXECUTE') x`).then((x) => x[0].x);
+    for (const r of ['anon', 'authenticated', 'service_role']) { for (const fn of ['public.cardiolink_usuarios_guard_token_v1()', 'public.cardiolink_usuarios_token_vigente_v1()']) aserta(await f(fn, r), fn + ' para ' + r); for (const fn of ['public.cardiolink_usuarios_revocar_v1(uuid,text)', 'public.cardiolink_usuarios_trg_revocar_v1()']) aserta(!(await f(fn, r)), fn + ' expuesta a ' + r); }
+    const tp = (r, p) => q(`select has_table_privilege('${r}', 'public.cardiolink_usuarios_revocaciones_v1', '${p}') x`).then((x) => x[0].x); aserta(!(await tp('anon', 'SELECT')) && !(await tp('authenticated', 'SELECT')) && (await tp('service_role', 'SELECT')) && !(await tp('service_role', 'INSERT')) && !(await tp('service_role', 'UPDATE')), 'tabla');
+  });
+  // ---- Storage (componente 3) sobre un storage.objects de PRUEBA ----
+  await db.exec(`create schema storage; create table storage.objects (id serial primary key, bucket_id text not null, name text not null, owner uuid); alter table storage.objects enable row level security;
+    grant usage on schema storage to authenticated; grant select, insert, update, delete on storage.objects to authenticated; grant usage, select on sequence storage.objects_id_seq to authenticated;
+    create policy permisiva_select on storage.objects for select to authenticated using (true); create policy permisiva_insert on storage.objects for insert to authenticated with check (true);
+    create policy permisiva_update on storage.objects for update to authenticated using (true) with check (true); create policy permisiva_delete on storage.objects for delete to authenticated using (true);
+    insert into storage.objects (bucket_id, name) values ('patient-documents', 'a/1.pdf'), ('patient-documents', 'a/2.pdf'), ('billing-copies', 'b/3.pdf');`);
+  const comoAuth = async (cl, sql) => { await db.exec('reset role;'); await db.query(`select set_config('request.jwt.claims', '${cl.replace(/'/g, "''")}', false)`); await db.exec('set role authenticated;'); try { return { ok: true, rows: (await db.query(sql)).rows }; } catch (e) { return { ok: false, msg: String(e.message) }; } finally { await db.exec('reset role;'); await db.query("select set_config('request.jwt.claims', '', false)"); } };
+  await t('S11 Storage: con la política restrictiva el token VIGENTE conserva todos sus permisos (leer, listar, escribir, actualizar, borrar) y el ANTERIOR no puede NADA, incluida la generación de URLs firmadas (SELECT)', async () => {
+    const m = await ent.cuentaConRol('qa3_stg', 'secretaria'); const ok0 = await sesionAbs(m.id, "now() - interval '1 hour'"); aserta((await comoAuth(claims(m.id, ok0), 'select count(*)::int c from storage.objects')).rows[0].c === 3, 'sin la política, todo visible');
+    await db.exec(SQL.stg); await cambiarEstado(m.id, false); await cambiarEstado(m.id, true); const nueva = await sesion(m.id, 5); const sana = await ent.cuentaConRol('qa3_stg2', 'secretaria'); const sanaS = await sesionAbs(sana.id, 'now()');
+    for (const [nom, s] of [['viejo', ok0], ['viejo con iat nuevo', ok0]]) { const cl = claims(m.id, s, nom.includes('iat') ? { iat: iatAhora() + 3000 } : {});
+      aserta((await comoAuth(cl, 'select count(*)::int c from storage.objects')).rows[0].c === 0, nom + ': lectura/listado/URL firmada (SELECT) bloqueados'); const w = await comoAuth(cl, "insert into storage.objects (bucket_id, name) values ('billing-copies', 'x/viejo.pdf')"); aserta(!w.ok && /row-level security/i.test(w.msg), nom + ': escritura bloqueada');
+      aserta((await comoAuth(cl, "update storage.objects set name = name || 'x' returning id")).rows.length === 0, nom + ': actualización sin filas'); aserta((await comoAuth(cl, 'delete from storage.objects returning id')).rows.length === 0, nom + ': borrado sin filas'); }
+    const cn = claims(m.id, nueva); aserta((await comoAuth(cn, 'select count(*)::int c from storage.objects')).rows[0].c === 3, 'vigente: lee todo'); aserta((await comoAuth(cn, "insert into storage.objects (bucket_id, name) values ('billing-copies', 'x/nuevo.pdf')")).ok, 'vigente: escribe');
+    aserta((await comoAuth(cn, "update storage.objects set name = name where name = 'x/nuevo.pdf' returning id")).rows.length === 1 && (await comoAuth(cn, "delete from storage.objects where name = 'x/nuevo.pdf' returning id")).rows.length === 1, 'vigente: actualiza y borra');
+    aserta((await comoAuth(claims(sana.id, sanaS), 'select count(*)::int c from storage.objects')).rows[0].c === 3, 'cuenta sin revocación intacta');
+  });
+  await t('S12 Storage: la política restrictiva PRESERVA las restricciones clínicas existentes: si una política permisiva limita las filas, el token vigente sigue limitado a ellas (AND)', async () => {
+    const m = (await q("select id from auth.users where email = 'qa3_stg@cardiolink.local'"))[0].id; const nueva = (await q(`select id from auth.sessions where user_id = '${m}' order by created_at desc limit 1`))[0].id;
+    await db.exec("drop policy permisiva_select on storage.objects; create policy clinica_select on storage.objects for select to authenticated using (bucket_id = 'billing-copies');");
+    aserta((await comoAuth(claims(m, nueva), 'select count(*)::int c from storage.objects')).rows[0].c === 1, 'el vigente ve sólo lo que la política clínica permite (no más)'); await db.exec("drop policy clinica_select on storage.objects; create policy permisiva_select on storage.objects for select to authenticated using (true);");
+  });
+  await t('S13 ROLLBACKS INDEPENDIENTES: la base se NIEGA mientras el gancho o la política de Storage sigan activos; cada componente se retira solo; al final todo vuelve EXACTAMENTE al estado original; re-aplicable', async () => {
+    await db.exec(SQL.activar.replace(/^--.*$/gm, '').split('ALTER ROLE authenticator RESET')[0]);                    // gancho activo (ALTER ROLE ... SET + NOTIFY)
+    let m = await err(() => db.exec(SQL.rb)); aserta(m && /gancho db-pre-request sigue activo/.test(m), 'con el gancho activo: ' + m);
+    await db.exec(SQL.ganchoRb); aserta((await q("select count(*)::int c from pg_db_role_setting s join pg_roles r on r.oid = s.setrole, unnest(s.setconfig) c where r.rolname = 'authenticator' and c like 'pgrst.db_pre_request=%'"))[0].c === 0, 'el rollback del gancho lo retira');
+    m = await err(() => db.exec(SQL.rb)); aserta(m && /política restrictiva de Storage sigue aplicada/.test(m), 'con la política: ' + m);
+    await db.exec(SQL.stgRb); aserta((await q("select count(*)::int c from pg_policy where polrelid = 'storage.objects'::regclass and polname = 'cardiolink_token_vigente_v1_restrictiva'"))[0].c === 0, 'el rollback de Storage la retira; las permisivas quedan');
+    m = await err(() => db.exec(SQL.rb)); aserta(m && /abortado: hay \d+ revocaciones/.test(m), 'con revocaciones y sin confirmación: ' + m);
+    await db.exec("begin; set local cardiolink.rollback_confirmado = 'si';\n" + SQL.rb.replace(/^BEGIN;$/m, '').replace(/^SET LOCAL lock_timeout.*$/m, '')); aserta((await hashes()) === antes, 'no restauró el estado original');
+    aserta((await q("select to_regclass('public.cardiolink_usuarios_revocaciones_v1') x"))[0].x === null, 'tabla eliminada'); await db.exec(SQL.base); aserta((await q('select count(*)::int c from public.cardiolink_usuarios_revocaciones_v1'))[0].c === 0, 'reaplicada limpia');
+  });
+  await t('S14 no interfiere con el portal público ni las funciones legítimas: el portal usa Edge Functions con service_role (el gancho no actúa); las 3 Edge Functions con JWT de usuario validan con auth.getUser (que rechaza sesiones revocadas)', async () => {
+    const portal = await texto('../../supabase/functions/portal-gateway/index.ts'); aserta(/SUPABASE_SERVICE_ROLE_KEY/.test(portal) && !/auth\.getUser/.test(portal), 'el portal usa service_role');
+    for (const f of ['admin-users', 'patient-communications', 'patient-document-delivery']) aserta(/auth\.getUser\(/.test(await texto(`../../supabase/functions/${f}/index.ts`)), f + ' valida con getUser');
+    const sana = await ent.cuentaConRol('qa3_portal', 'secretaria'); aserta((await vigente(JSON.stringify({ role: 'anon' }), null)) === true && (await vigente(JSON.stringify({ role: 'service_role', sub: sana.id }), null)) === true, 'anon y service_role intactos');
+  });
+  await t('S16 ENSAYO REVERSIBLE generado + CHECKS: termina en ENSAYO_SESIONES_OK, no deja nada, y los checks reflejan antes/después', async () => {
+    const e2 = await crearEntorno({ PGlite, texto, P }); const ENS = await texto(P + 'usuarios_v1_sesiones_PROPUESTA_ensayo_reversible.sql'), CHK = await texto(P + 'usuarios_v1_sesiones_PROPUESTA_checks.sql');
+    await e2.db.exec('create table if not exists public.cardiolink_pacientes (id text primary key);'); const chk = async () => (await e2.q(CHK))[0].checks_sesiones; const a0 = await chk(); aserta(a0.base === false && a0.gancho === 'inactivo' && a0.storage === false && a0.revocaciones === null, JSON.stringify(a0));
+    let m = null; try { await e2.db.exec(ENS); } catch (e) { m = String(e.message || e); try { await e2.db.exec('rollback'); } catch (_e) { /* sin tx */ } }
+    aserta(m && /ENSAYO_SESIONES_OK/.test(m), 'ensayo: ' + m); const a1 = await chk(); aserta(a1.base === false && a1.cuentas_auth === a0.cuentas_auth && a1.sesiones_auth === a0.sesiones_auth && a1.funciones_centrales_hash === a0.funciones_centrales_hash && a1.politicas_public_hash === a0.politicas_public_hash, 'quedó algo: ' + JSON.stringify(a1));
+    await e2.db.exec(SQL.base); const a2 = await chk(); aserta(a2.base === true && a2.tabla_rls === true && a2.disparadores === 3 && a2.privilegios_ok === true && a2.revocaciones === 0 && a2.funciones_centrales_hash === a0.funciones_centrales_hash && a2.politicas_public_hash === a0.politicas_public_hash, 'después: ' + JSON.stringify(a2));
+    return m.slice(0, 70);
+  });
+  // ---- mutaciones ----
+  const MUT = [
+    ['el token anterior se aceptaría (se omite la comparación con tokens_desde)', 'base', 'RETURN coalesce(v_sc >= v_desde, false);', 'RETURN true;'],
+    ['la renovación evitaría el control (se compara el iat en vez de la sesión)', 'base', 'RETURN coalesce(v_sc >= v_desde, false);', "RETURN coalesce(nullif(v_claims ->> 'iat', '')::bigint, 0) >= floor(extract(epoch FROM v_desde))::bigint;"],
+    ['un NULL inesperado (created_at nulo) se aceptaría', 'base', 'IF NOT FOUND OR v_sc IS NULL THEN RETURN false; END IF;\n    RETURN coalesce(v_sc >= v_desde, false);', 'IF NOT FOUND THEN RETURN false; END IF;\n    RETURN coalesce(v_sc >= v_desde, true);'],
+    ['la sesión de OTRA cuenta validaría el token', 'base', 'WHERE s.id = v_sid AND s.user_id = v_uid AND', 'WHERE s.id = v_sid AND'],
+    ['una cuenta NUEVA quedaría revocada (su primera sesión no valdría)', 'base', "IF EXISTS (SELECT 1 FROM auth.users u WHERE u.id = new.user_id AND u.last_sign_in_at IS NOT NULL) THEN", 'IF true THEN'],
+    ['desactivar no revocaría', 'base', 'WHEN (old.active IS TRUE AND new.active IS NOT TRUE)', 'WHEN (false)'],
+    ['una sesión VENCIDA se aceptaría', 'base', ' AND (s.not_after IS NULL OR s.not_after > now())', ''],
+    ['un error interno del control habilitaría el acceso (falla abierta)', 'base', "EXCEPTION WHEN OTHERS THEN\n    RETURN v_rol_sesion IS DISTINCT FROM 'authenticated';", "EXCEPTION WHEN OTHERS THEN\n    RETURN true;"],
+    ['un authenticated sin claims se permitiría', 'base', "RETURN v_rol_sesion IS DISTINCT FROM 'authenticated';                       --", "RETURN true;                       --"],
+    ['la política de Storage sería permisiva (no restringiría)', 'stg', 'AS RESTRICTIVE', 'AS PERMISSIVE']];
+  await t('S0 la verificación mínima da cero fallos sobre el SQL real (línea base de las mutaciones)', async () => { const f = await verificar({ base: SQL.base, stg: SQL.stg }); aserta(f.length === 0, f.join(' | ')); });
+  for (const [desc, comp, de, a] of MUT) {
+    await t('S15 mutación: si ' + desc + ', la verificación FALLA', async () => {
+      const mx = { base: SQL.base, stg: SQL.stg }; if (mx[comp].split(de).length !== 2) throw new Error('mutación no aplicable (texto no encontrado o repetido)'); mx[comp] = mx[comp].replace(de, a);
+      let f; try { f = await verificar(mx); } catch (e) { f = ['EXCEPCIÓN ' + String(e.message).slice(0, 80)]; } aserta(f.length > 0, 'la mutación NO fue detectada'); return f.slice(0, 2).join(' | ');
+    });
+  }
+} catch (e) { log(false, 'EXCEPCIÓN GENERAL', e.stack || e.message || String(e)); }
+const f = results.filter((r) => !r.ok).length; out.innerHTML += `\n\n<b>${results.length - f}/${results.length} OK · ${f} falla(s)</b>`; window.__done = true;
+</script></body></html>

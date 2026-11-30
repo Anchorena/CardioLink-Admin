@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>QA · incremental concesión atómica · Gestión de usuarios V1</title>
+<style>body{font:13px/1.5 system-ui;margin:16px}pre{white-space:pre-wrap}.ok{color:#166534}.fail{color:#b91c1c;font-weight:700}</style></head>
+<body><h2>QA local del SQL INCREMENTAL de la concesión atómica del intento (PGlite)</h2>
+<p>Parte del Bloque 1 TAL COMO ESTÁ EN STAGING (maestro anterior a la concesión, guardado en fixtures/) y prueba: checks, aplicación, equivalencia exacta con el maestro actualizado, re-aplicación, rollback, ensayo reversible y mutaciones del propio ensayo.</p><pre id="out">cargando…</pre>
+<script type="module">
+import { PGlite } from 'https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.2.17/dist/index.js';
+const out = document.getElementById('out'); const results = []; window.__results = results; window.__done = false;
+const log = (ok, name, extra) => { results.push({ ok, name, extra: extra || '' }); out.innerHTML += `\n<span class="${ok ? 'ok' : 'fail'}">${ok ? 'OK  ' : 'FALLA'}</span> ${name}${extra ? ' — ' + String(extra).slice(0, 260) : ''}`; };
+const texto = async (f) => (await fetch(f + '?' + Date.now())).text();
+const P = '../../docs/propuestas/pending_review_';
+let db; const q = (s) => db.query(s).then((r) => r.rows);
+async function t(n, fn) { try { const r = await fn(); log(true, n, typeof r === 'string' ? r : ''); } catch (e) { log(false, n, e.message || String(e)); } }
+async function err(fn) { try { await fn(); return null; } catch (e) { try { await db.exec('rollback'); } catch (_e) { /* sin transacción */ } return String(e.message || e); } }
+const aserta = (c, m) => { if (!c) throw new Error('FALLA ' + m); };
+async function base(sqlBloque1) { db = new PGlite(); await db.exec(await texto('stubs.sql')); await db.exec(await texto(P + 'seguridad_clinica_v1_p1_asociaciones.sql')); await db.exec(await texto('stubs_post_p1.sql')); await db.exec('create table public.cardiolink_pacientes (id text primary key);'); await db.exec(sqlBloque1); }
+const huella = () => q(`select (select md5(coalesce(string_agg(p.oid::regprocedure::text || md5(p.prosrc) || coalesce(p.proacl::text,'') || coalesce(p.proconfig::text,''), '|' order by p.oid::regprocedure::text), '')) from pg_proc p where p.pronamespace = 'public'::regnamespace) fn,
+  (select md5(string_agg(column_name || ':' || data_type, '|' order by column_name)) from information_schema.columns where table_schema = 'public' and table_name = 'cardiolink_usuarios_altas_v1') cols`).then((r) => JSON.stringify(r[0]));
+try {
+  const FIX = await texto('fixtures/pending_review_usuarios_v1_sin_concesion.sql'), MAESTRO = await texto(P + 'usuarios_v1.sql');
+  const INCR = await texto(P + 'usuarios_v1_incr_alta_intento.sql'), RB = await texto(P + 'usuarios_v1_incr_alta_intento_rollback.sql'), CHK = await texto(P + 'usuarios_v1_incr_alta_intento_checks.sql'), ENS = await texto(P + 'usuarios_v1_incr_alta_intento_ensayo_reversible.sql');
+  const chk = async () => (await q(CHK))[0].checks_incr_alta_intento;
+  await base(MAESTRO); const huellaMaestro = await huella(); const modMaestro = (await chk()).funciones_modulo;
+  await t('C0 el maestro actual ya incluye la concesión (con_concesion) y el de STAGING (fixture) no', async () => { aserta((await chk()).estado === 'con_concesion', 'maestro'); await base(FIX); aserta((await chk()).estado === 'sin_concesion', 'fixture'); });
+  await base(FIX); const huellaAntes = await huella(); const antes = await chk();
+  await t('C1 checks ANTES: sin_concesion, 0 columnas, 0 funciones, tabla sin escritura directa', async () => { aserta(antes.estado === 'sin_concesion' && antes.columnas === 0 && antes.funciones === 0 && antes.bloque1_aplicado === true && antes.tabla_sin_escritura_directa === true, JSON.stringify(antes)); });
+  await t('C2 ensayo reversible sobre el estado de STAGING: termina en ENSAYO_CONCESION_OK y NO deja nada (estado idéntico)', async () => {
+    const m = await err(() => db.exec(ENS)); aserta(m && /ENSAYO_CONCESION_OK/.test(m), 'resultado del ensayo: ' + m); aserta((await huella()) === huellaAntes, 'quedó algo del ensayo'); aserta((await q("select count(*)::int c from auth.users where email like 'qa5l%'"))[0].c === 0, 'quedaron cuentas de prueba'); aserta((await chk()).estado === 'sin_concesion', 'estado');
+    return m.slice(0, 80);
+  });
+  await t('C3 aplicar el incremental REAL: checks DESPUÉS (con_concesion, 2 columnas, 2 funciones, privilegios_ok, +2 funciones del módulo)', async () => {
+    await db.exec(INCR); const d = await chk(); aserta(d.estado === 'con_concesion' && d.columnas === 2 && d.funciones === 2 && d.privilegios_ok === true && d.tabla_sin_escritura_directa === true && d.funciones_modulo === antes.funciones_modulo + 2, JSON.stringify(d));
+  });
+  await t('C4 EQUIVALENCIA: el STAGING actual + incremental queda IDÉNTICO al maestro actualizado aplicado de cero (funciones, privilegios, configuración, columnas)', async () => { aserta((await huella()) === huellaMaestro, 'difiere del maestro'); });
+  await t('C5 re-aplicar el incremental se rechaza', async () => { const m = await err(() => db.exec(INCR)); aserta(m && /ya está aplicada/.test(m), String(m)); });
+  await t('C6 la columna nueva admite NULL: las reservas existentes siguen funcionando sin migrar datos', async () => { const c = await q("select is_nullable from information_schema.columns where table_name = 'cardiolink_usuarios_altas_v1' and column_name in ('intento_en','intento_id')"); aserta(c.length === 2 && c.every((x) => x.is_nullable === 'YES'), JSON.stringify(c)); });
+  await t('C7 rollback: vuelve EXACTAMENTE al estado anterior (sin_concesion, huella idéntica)', async () => { await db.exec(RB); aserta((await chk()).estado === 'sin_concesion', 'estado'); aserta((await huella()) === huellaAntes, 'huella distinta'); });
+  await t('C8 rollback repetido se rechaza (no aplicada)', async () => { const m = await err(() => db.exec(RB)); aserta(m && /no está aplicada/.test(m), String(m)); });
+  await t('C9 re-aplicable tras el rollback y el ensayo sigue pasando con el incremental aplicado de antemano? (NO: se rechaza por precondición, sin cambios)', async () => { await db.exec(INCR); const m = await err(() => db.exec(ENS)); aserta(m && /ya está aplicada/.test(m), String(m)); await db.exec(RB); });
+  const MUT = [
+    ['la verificación de propiedad siempre daría vigente', INCR, "v.estado = 'reservada' AND v.vence_en >= now() AND v.intento_id IS NOT DISTINCT FROM p_intento", 'true'],
+    ['la concesión ignoraría la ventana', INCR, 'IF v_edad < p_ventana_seg THEN', 'IF false THEN'],
+    ['la concesión no reemplazaría el identificador (reutilizaría el anterior)', INCR, 'v_id := gen_random_uuid();', 'v_id := coalesce(v.intento_id, gen_random_uuid());'],
+    ['una cuenta sin permiso podría consultar', INCR.replace("IF NOT public.cardiolink_usuarios_actor_ok_v1(p_actor) THEN RAISE EXCEPTION 'Sin permiso para gestionar usuarios' USING ERRCODE = '42501', HINT = 'ACTOR_NO_AUTORIZADO'; END IF;\n  IF p_solicitud IS NULL OR p_intento", "IF p_solicitud IS NULL OR p_intento"), '', ''],
+    ['authenticated podría ejecutar la concesión', INCR, 'TO service_role;\nDO $$\nBEGIN\n  IF has_function_privilege(\'anon\', \'public.cardiolink_usuario_alta_intento_vigente_v1', 'TO service_role, authenticated;\nDO $$\nBEGIN\n  IF has_function_privilege(\'anon\', \'public.cardiolink_usuario_alta_intento_vigente_v1']];
+  for (const [desc, src, de, a] of MUT) {
+    await t('C10 mutación: si ' + desc + ', el ensayo o los checks FALLAN', async () => {
+      await base(FIX); const mutado = de ? (src.split(de).length === 2 ? src.replace(de, a) : null) : src; if (!mutado || mutado === INCR && !de) throw new Error('mutación no aplicable'); if (mutado === INCR) throw new Error('mutación sin efecto');
+      const ensayo = ENS.replace(/-- ===== APLICAR el incremental =====[\s\S]*?CALL pg_temp\.despues\(\);/, (m) => '-- ===== APLICAR el incremental =====\n' + mutado.replace(/^BEGIN;$/m, '').replace(/^COMMIT;$/m, '') + '\nCALL pg_temp.despues();');
+      const m = await err(() => db.exec(ensayo)); aserta(m && !/ENSAYO_CONCESION_OK/.test(m), 'el ensayo NO detectó la mutación: ' + m); return String(m).slice(0, 90);
+    });
+  }
+} catch (e) { log(false, 'EXCEPCIÓN GENERAL', e.stack || e.message || String(e)); }
+const f = results.filter((r) => !r.ok).length; out.innerHTML += `\n\n<b>${results.length - f}/${results.length} OK · ${f} falla(s)</b>`; window.__done = true;
+</script></body></html>

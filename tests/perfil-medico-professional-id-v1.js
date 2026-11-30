@@ -11,6 +11,7 @@ const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
 const app = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
+const PI = require('../cardiolink-primer-ingreso-v1.js');   // Bloque 4: perfil reconocible desde el servidor para cuentas gestionadas sin entrada heredada (se usa DESPUÉS del perfil heredado y con los mismos candados)
 
 function tramo(desde, hasta) {
   const i = app.indexOf(desde), j = app.indexOf(hasta, i + 1);
@@ -25,7 +26,7 @@ const CODIGO = [
 
 function sesion(email, ident, opc) {
   opc = opc || {};
-  const data = { usuarios: opc.usuarios || [], roles: [], profesionales: [{ id: 'rogelio', nombre: 'Dr. Rogelio Anchorena' }, { id: 'matias', nombre: 'Dr. Matías Anchorena' }] };
+  const data = { usuarios: opc.usuarios || [], roles: [], profesionales: opc.profesionales || [{ id: 'rogelio', nombre: 'Dr. Rogelio Anchorena' }, { id: 'matias', nombre: 'Dr. Matías Anchorena' }] };
   const f = new Function('env',
     'let usuarioPerfilActual=null;' +
     'const usuarioSupabase=env.email===null?null:{id:"u1",email:env.email};' +
@@ -36,9 +37,10 @@ function sesion(email, ident, opc) {
     'const backendTieneAccesoTurnos=env.secretaria===true;' +
     'const backendMensajeriaV1={login:"login_backend"};' +
     'const directorioMensajesV1=[];' +
+    'const window={CardioLinkPrimerIngresoV1:env.PI};' +
     CODIGO +
     '\nreturn {perfil:perfilUsuarioActual,rolBase:rolBaseUsuarioActual,esMatiasDuenio,esMedico,esSecretaria,esAdminComun};');
-  return f({ email, ident, data, adminOwner: opc.adminOwner, secretaria: opc.secretaria });
+  return f({ email, ident, data, adminOwner: opc.adminOwner, secretaria: opc.secretaria, PI });
 }
 const medico = p => ({ role: 'medico', professional_id: p });
 
@@ -103,6 +105,26 @@ caso('4b. otros roles sin cambios: secretaría y owner/admin siguen por su camin
   assert.equal(duenio.perfil().id, 'matias'); assert.equal(duenio.esMatiasDuenio(), true);
   const sinBackend = sesion('rga@gmail.com', null);
   assert.equal(sinBackend.perfil().id, 'usr_sin_config');
+});
+caso('6. Bloque 4 · médico NUEVO (profesional del catálogo, sin entrada heredada): perfil reconocido desde el servidor, SIN "Perfil no configurado" y sin cambiar permisos', () => {
+  const prof = [{ id: 'ana_perez', nombre: 'Dra. Ana Pérez', area: 'Cardiología' }, { id: 'matias', nombre: 'Dr. Matías Anchorena' }];
+  const s = sesion('ana.perez@cardiolink.local', medico('ana_perez'), { profesionales: prof }); const u = s.perfil();
+  assert.equal(u.id, 'backend_medico_ana_perez'); assert.equal(u.rol, 'medico'); assert.equal(u.profesionalId, 'ana_perez'); assert.notEqual(u.especialidad, 'Perfil no configurado'); assert.equal(u.perfilServidor, true);
+  assert.equal(s.rolBase(), 'medico'); assert.equal(s.esMedico(), true); assert.equal(s.esMatiasDuenio(), false); assert.equal(s.esAdminComun(), false); assert.equal(s.esSecretaria(), false);
+  assert.equal(sesion('x@cardiolink.local', medico(' ANA_Perez '), { profesionales: prof }).perfil().profesionalId, 'ana_perez', 'id canónico del catálogo');
+});
+caso('6b. Bloque 4 · el perfil del servidor NO pisa a la configuración heredada: con una entrada heredada del profesional (activa, inactiva o de otro rol) manda la heredada o el perfil mínimo', () => {
+  const prof = [{ id: 'ana_perez', nombre: 'Dra. Ana Pérez' }];
+  const activo = sesion('x@cardiolink.local', medico('ana_perez'), { profesionales: prof, usuarios: [{ id: 'm_ana', usuario: 'ana', nombre: 'Dra. Ana', rol: 'medico', profesionalId: 'ana_perez', activo: true }] }).perfil(); assert.equal(activo.id, 'm_ana');
+  const inactivo = sesion('x@cardiolink.local', medico('ana_perez'), { profesionales: prof, usuarios: [{ id: 'm_ana', usuario: 'ana', nombre: 'Dra. Ana', rol: 'medico', profesionalId: 'ana_perez', activo: false }] }).perfil(); assert.equal(inactivo.id, 'usr_sin_config', 'desactivado localmente: fail-closed');
+  const otroRol = sesion('x@cardiolink.local', medico('ana_perez'), { profesionales: prof, usuarios: [{ id: 's_ana', usuario: 'ana', nombre: 'Ana', rol: 'secretaria', profesionalId: 'ana_perez', activo: true }] }).perfil(); assert.equal(otroRol.id, 'usr_sin_config');
+  assert.equal(sesion('x@cardiolink.local', medico('no_existe'), { profesionales: prof }).perfil().id, 'usr_sin_config', 'profesional ausente del catálogo');
+  assert.equal(sesion('x@cardiolink.local', medico('matias'), { profesionales: prof }).perfil().id, 'usr_sin_config', 'el profesional del dueño nunca se asigna por esta vía');
+  assert.equal(sesion('x@cardiolink.local', null).perfil().id, 'usr_sin_config', 'sin identidad de backend: perfil mínimo, como siempre');
+});
+caso('6c. Bloque 4 · administrador sin entrada heredada ni professional_id: perfil de administrador del servidor; los permisos no cambian (ya resolvían a admin)', () => {
+  const s = sesion('adm@cardiolink.local', { role: 'admin', professional_id: '' }, { adminOwner: true }); const u = s.perfil();
+  assert.equal(u.rol, 'admin'); assert.equal(u.perfilServidor, true); assert.equal(s.rolBase(), 'admin'); assert.equal(s.esMatiasDuenio(), false);
 });
 caso('estático: la corrección está en perfilUsuarioActual y usa helpers de normalización', () => {
   assert.ok(app.includes('function normalizarProfesionalIdV1'));

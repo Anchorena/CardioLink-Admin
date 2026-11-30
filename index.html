@@ -20,6 +20,7 @@
 <link rel="stylesheet" href="cardiolink-copias-facturacion-v1.css?v=2-pendientes">
 <link rel="stylesheet" href="cardiolink-presentaciones-os-v1.css?v=1">
 <link rel="stylesheet" href="cardiolink-proyeccion-cobros-v1.css?v=1">
+<link rel="stylesheet" href="cardiolink-usuarios-permisos-v1.css?v=2">
 <script>
 window.CARDIOLINK_BUILD="4.0.9.6";
 if("serviceWorker" in navigator){window.addEventListener("load",()=>{navigator.serviceWorker.getRegistrations().then(rs=>rs.forEach(r=>r.update())).catch(()=>{});});}
@@ -872,7 +873,7 @@ if("serviceWorker" in navigator){window.addEventListener("load",()=>{navigator.s
         <button type="button" data-config-v1-section="prestaciones">Prestaciones</button>
         <button type="button" data-config-v1-section="coberturas">Coberturas y valores</button>
         <button type="button" data-config-v1-section="documentos">Documentos e identidad</button>
-        <button type="button" data-config-v1-section="usuarios">Usuarios y accesos</button>
+        <button type="button" data-config-v1-section="usuarios">Usuarios y permisos</button>
         <button type="button" data-config-v1-section="administracion">Administración</button>
         <button type="button" data-config-v1-section="datos">Datos y backups</button>
         <button type="button" data-config-v1-section="ayuda">Ayuda</button>
@@ -1116,7 +1117,10 @@ if("serviceWorker" in navigator){window.addEventListener("load",()=>{navigator.s
 <script src="cardiolink-seguridad-local-v1.js?v=fe-1"></script>
 <!-- Padrón compartido / Carga paginada V1: lectura completa por páginas (Supabase corta en 1000 filas). Debe cargar antes de app.js. -->
 <script src="cardiolink-carga-paginada-v1.js?v=pag-1"></script>
-<script src="app.js?v=40132-identidad-protegida"></script>
+<!-- Gestión de usuarios V1 / Bloque 4: núcleo puro + primer ingreso (cambio obligatorio de contraseña y perfil desde el servidor). Deben cargar ANTES de app.js: el inicio de sesión los usa. -->
+<script src="cardiolink-usuarios-permisos-core-v1.js?v=3-nombres"></script>
+<script src="cardiolink-primer-ingreso-v1.js?v=1"></script>
+<script src="app.js?v=40134-usuarios-b4"></script>
 <!-- Seguridad clínica V1 / Bloque 4B: configuración administrativa de Secretaría por RPC. Debe cargar después de app.js y antes del primer login. -->
 <script src="cardiolink-config-secretaria-v1.js?v=fe-1"></script>
 <!-- Persistencia V1 / R2B: motor de fusión de tres vías + integración (Dueño/Admin: UPDATE condicionado por updated_at; avisos de conflicto). Después de app.js. -->
@@ -1145,6 +1149,8 @@ if("serviceWorker" in navigator){window.addEventListener("load",()=>{navigator.s
 <script src="cardiolink-config-v1.js?v=1a-fase6-branding-pdf"></script>
 <!-- Seguridad clínica V1 / Bloque 3: asociaciones Secretaría–Médicos dentro de Usuarios y accesos (STAGING y Production; falla cerrado en cualquier otro backend; la autorización owner/admin la valida la RPC). Debe cargar después de app.js. -->
 <script src="cardiolink-asociaciones-ui-v1.js?v=2-prod"></script>
+<!-- Gestión de usuarios V1 / Bloque 3: "Usuarios y permisos" (sólo Dueño y Administrador). Lecturas por las 5 RPC aprobadas; escrituras sólo por la Edge Function admin-users. -->
+<script src="cardiolink-usuarios-permisos-v1.js?v=3-nombres"></script>
 <script src="cardiolink-dashboard-v1.js?v=1"></script>
 <script src="cardiolink-agenda-v1.js?v=2-r2b"></script>
 <script src="cardiolink-pedidos-rapidos-v1.js?v=1"></script>

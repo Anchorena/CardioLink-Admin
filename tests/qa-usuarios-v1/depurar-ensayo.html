@@ -1,0 +1,9 @@
+<!doctype html><html><head><meta charset="utf-8"><title>depurar ensayo</title></head><body><pre id="out">…</pre>
+<script type="module">
+import { PGlite } from 'https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.2.17/dist/index.js';
+const out = document.getElementById('out'); const T = async (f) => (await fetch(f + '?' + Date.now())).text();
+const P = '../../docs/propuestas/pending_review_';
+const nombre = new URLSearchParams(location.search).get('f') || 'usuarios_v1_incr_nombres_ensayo_reversible.sql';
+const db = new PGlite(); await db.exec(await T('stubs.sql')); await db.exec(await T(P + 'seguridad_clinica_v1_p1_asociaciones.sql')); await db.exec(await T('stubs_post_p1.sql')); await db.exec('create table public.cardiolink_pacientes (id text primary key);'); await db.exec(await T(P + 'usuarios_v1.sql'));
+try { await db.exec(await T(P + nombre)); out.textContent = 'SIN ERROR'; } catch (e) { out.textContent = 'ERROR: ' + e.message + '\nWHERE: ' + (e.where || '') + '\nDETAIL: ' + (e.detail || '') + '\nHINT: ' + (e.hint || ''); }
+</script></body></html>

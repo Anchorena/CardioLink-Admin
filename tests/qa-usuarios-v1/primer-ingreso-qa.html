@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QA · Primer ingreso (cambio obligatorio de contraseña) · Bloque 4</title>
+<link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../cardiolink-ui.css"><link rel="stylesheet" href="../../cardiolink-usuarios-permisos-v1.css">
+<style>body{margin:0}#resultados{white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;padding:12px;background:#0b1220;color:#d1d5db}.ok{color:#86efac}.fail{color:#fca5a5;font-weight:700}</style></head>
+<body>
+<main class="main" id="appFalsa" style="padding:16px"><p>Contenido clínico simulado: NO debe poder alcanzarse mientras el panel de primer ingreso está abierto.</p><button type="button" id="btnClinico">Abrir historia clínica</button></main>
+<pre id="resultados" aria-live="polite"></pre>
+<script>
+/* Espías: ningún almacenamiento, cookie, IndexedDB ni consola puede recibir contraseñas */
+window.__esp = { storage: [], idb: 0, consola: [] };
+['setItem', 'removeItem'].forEach((m) => { const o = Storage.prototype[m]; Storage.prototype[m] = function () { window.__esp.storage.push(m + ':' + arguments[0]); return o.apply(this, arguments); }; });
+try { const o = indexedDB.open.bind(indexedDB); indexedDB.open = function () { window.__esp.idb++; return o.apply(null, arguments); }; } catch (_e) { /* sin indexedDB */ }
+['log', 'info', 'debug', 'warn', 'error'].forEach((m) => { const o = console[m].bind(console); console[m] = function () { window.__esp.consola.push(Array.from(arguments).map(String).join(' ')); return o.apply(null, arguments); }; });
+</script>
+<script src="../../cardiolink-usuarios-permisos-core-v1.js"></script>
+<script src="../../cardiolink-primer-ingreso-v1.js"></script>
+<script>
+(function () {
+  'use strict';
+  const PI = window.CardioLinkPrimerIngresoV1; const res = []; window.__results = res; window.__done = false; const out = document.getElementById('resultados');
+  const reg = (ok, nombre, extra) => { res.push({ ok: !!ok, nombre, extra: extra || '' }); out.insertAdjacentHTML('beforeend', `<span class="${ok ? 'ok' : 'fail'}">${ok ? 'OK   ' : 'FALLA'}</span> ${nombre.replace(/</g, '&lt;')}${extra && !ok ? ' — ' + String(extra).replace(/</g, '&lt;').slice(0, 300) : ''}\n`); };
+  const ok = (c, m) => { if (!c) throw new Error('FALLA ' + m); };
+  async function t(nombre, fn) { try { await fn(); reg(true, nombre); } catch (e) { reg(false, nombre, e && e.message ? e.message : e); } finally { document.querySelectorAll('.cl-pi-overlay').forEach((n) => n.remove()); } }
+  const $ = (s, r) => (r || document).querySelector(s); const $$ = (s, r) => [...(r || document).querySelectorAll(s)];
+  const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function esperar(fn, ms) { const t0 = Date.now(); while (Date.now() - t0 < (ms || 3000)) { try { const v = fn(); if (v) return v; } catch (_e) { /* aún no */ } await dormir(20); } return null; }
+  const tipear = (el, v) => { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); };
+  const boton = (txt) => $$('.cl-pi-overlay button').find((b) => b.textContent.trim() === txt);
+  const panel = () => $('.cl-pi-overlay');
+  const texto = () => (panel() ? panel().textContent.replace(/\s+/g, ' ').trim() : '');
+  const SECRETOS = ['Segura-2026x', 'Otra-2026yz9'];
+
+  /* Servidor simulado: sólo lo que usa el módulo (mi_credencial, admin-users, signInWithPassword) */
+  function servidor(estado0, extra) {
+    const S = Object.assign({ estado: estado0, vencida: false, rpcFalla: null, fallas: [], log: [], reingreso: false, signInFalla: false, noConfirma: false }, extra || {});
+    const jr = (status, body) => ({ data: null, error: { name: 'FunctionsHttpError', context: new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } }) } });
+    return { S, cliente: {
+      rpc: async (n) => {
+        S.log.push({ rpc: n });
+        if (S.rpcFalla === 'red') { S.rpcFalla = S.rpcFallaUna ? null : 'red'; return { data: null, error: { message: 'Failed to fetch' } }; }
+        if (S.rpcFalla === 'sesion') return { data: null, error: { message: 'JWT expired', code: 'PT401', hint: 'TOKEN_REVOCADO' } };
+        return { data: { estado: S.estado, debe_cambiar: S.estado === 'pendiente_cambio_password', vencida: S.vencida, expira_en: null }, error: null };
+      },
+      auth: { signInWithPassword: async () => { S.log.push({ auth: 'signInWithPassword' }); return S.signInFalla ? { data: null, error: { message: 'x' } } : { data: { user: {} }, error: null }; } },
+      functions: { invoke: async (n, op) => {
+        S.log.push({ accion: op.body.accion, claves: Object.keys(op.body).sort(), nueva: op.body.password_nueva });
+        const f = S.fallas.shift(); if (f === 'red') return { data: null, error: { name: 'FunctionsFetchError', context: new TypeError('Failed to fetch') } };
+        if (f && f.status) return jr(f.status, { ok: false, codigo: f.codigo, mensaje: f.mensaje || 'Error simulado' });
+        if (!S.noConfirma) S.estado = 'activa';
+        return { data: { ok: true, estado: 'activa', cambio: true, requiere_reingreso: S.reingreso }, error: null };
+      } } } };
+  }
+  const log = (s) => s.S.log; const acciones = (s) => log(s).filter((x) => x.accion);
+
+  (async function correr() {
+    const esc = new URLSearchParams(location.search).get('escena');   // escenas para capturas: ?escena=panel | panel-error | reintento [&tema=oscuro]
+    if (esc) {
+      out.style.display = 'none'; if (new URLSearchParams(location.search).get('tema') === 'oscuro') document.body.classList.add('dark');
+      const s = servidor(esc === 'reintento' ? 'activa' : 'pendiente_cambio_password'); if (esc === 'reintento') s.S.rpcFalla = 'red';
+      PI.verificar(s.cliente, { email: 'maria@cardiolink.local' }); await esperar(() => panel());
+      if (esc === 'panel-error') { tipear($('#clpi-nueva'), 'corta1'); tipear($('#clpi-rep'), 'otra'); }
+      if (esc === 'panel-ok') { tipear($('#clpi-nueva'), SECRETOS[0]); tipear($('#clpi-rep'), SECRETOS[0]); }
+      await dormir(250); window.__escenaLista = true; return;
+    }
+    await t('cuenta ACTIVA: se habilita directo, sin panel y sin llamar a admin-users', async () => {
+      const s = servidor('activa'); const r = await PI.verificar(s.cliente, { email: 'ana@cardiolink.local' }); ok(r.ok === true && r.estado === 'activa' && !r.password, 'ok'); ok(!panel() && acciones(s).length === 0, 'sin panel ni escritura');
+    });
+    await t('cuenta PROTEGIDA (dueño/administrador) y cuenta SIN ROL (compatibilidad): se habilitan como antes', async () => {
+      for (const e of ['protegida', 'sin_rol']) { const s = servidor(e); const r = await PI.verificar(s.cliente, { email: 'x@cardiolink.local' }); ok(r.ok === true && r.estado === e && !panel(), e); }
+    });
+    await t('cuenta DESACTIVADA: no se habilita ni se pide contraseña; mensaje claro', async () => {
+      const s = servidor('desactivada'); const r = await PI.verificar(s.cliente, { email: 'x@cardiolink.local' }); ok(r.ok === false && r.motivo === 'desactivada' && /desactivada/.test(r.mensaje) && !panel(), JSON.stringify(r));
+    });
+    await t('contraseña temporal VENCIDA (estado vencido, o pendiente marcada vencida): no se habilita; pide restablecimiento al administrador', async () => {
+      let s = servidor('password_temporal_vencida'); let r = await PI.verificar(s.cliente, { email: 'x@cardiolink.local' }); ok(r.ok === false && r.motivo === 'vencida' && /venció/.test(r.mensaje) && !panel(), 'estado');
+      s = servidor('pendiente_cambio_password', { vencida: true }); r = await PI.verificar(s.cliente, { email: 'x@cardiolink.local' }); ok(r.ok === false && r.motivo === 'vencida' && !panel() && acciones(s).length === 0, 'bandera vencida');
+    });
+    await t('estado DESCONOCIDO del servidor: fail-closed (no se habilita)', async () => {
+      const s = servidor('algo_nuevo'); const r = await PI.verificar(s.cliente, { email: 'x@cardiolink.local' }); ok(r.ok === false && r.motivo === 'desconocido', JSON.stringify(r));
+    });
+    await t('SESIÓN revocada o vencida al verificar: no se habilita y no aparece ningún panel', async () => {
+      const s = servidor('activa'); s.S.rpcFalla = 'sesion'; const r = await PI.verificar(s.cliente, { email: 'x@cardiolink.local' }); ok(r.ok === false && r.motivo === 'sesion' && !panel(), JSON.stringify(r));
+    });
+    await t('módulo sin cliente: no se habilita', async () => { const r = await PI.verificar(null, {}); ok(r.ok === false, 'sin cliente'); });
+
+    await t('ERROR DE RED al verificar: pantalla de reintento que BLOQUEA; "Reintentar" vuelve a consultar; nunca habilita sin respuesta', async () => {
+      const s = servidor('activa'); s.S.rpcFalla = 'red'; s.S.rpcFallaUna = true; const p = PI.verificar(s.cliente, { email: 'x@cardiolink.local' });
+      await esperar(() => panel()); ok(/No pudimos verificar tu cuenta/.test(texto()) && /No hubo respuesta del servidor/.test(texto()) && boton('Reintentar') && boton('Cerrar sesión'), 'pantalla de reintento'); ok(panel().getAttribute('data-cl-primer-ingreso') === '1' && getComputedStyle(panel()).position === 'fixed', 'cubre la aplicación');
+      const pendiente = await Promise.race([p, dormir(150).then(() => 'esperando')]); ok(pendiente === 'esperando', 'la verificación sigue sin resolver mientras no hay respuesta'); boton('Reintentar').click(); const r = await p; ok(r.ok === true && !panel(), 'tras reintentar con respuesta, habilita');
+    });
+    await t('ERROR DE RED y "Cerrar sesión": devuelve ok:false (la aplicación cierra la sesión local y no carga nada)', async () => {
+      const s = servidor('activa'); s.S.rpcFalla = 'red'; const p = PI.verificar(s.cliente, { email: 'x@cardiolink.local' }); await esperar(() => panel()); boton('Cerrar sesión').click(); const r = await p; ok(r.ok === false && r.motivo === 'salir' && !panel(), JSON.stringify(r));
+    });
+
+    await t('PRIMER INGRESO: el panel aparece; el resto de la aplicación queda cubierto; Escape no lo cierra; foco dentro', async () => {
+      const s = servidor('pendiente_cambio_password'); const p = PI.verificar(s.cliente, { email: 'ana@cardiolink.local' }); await esperar(() => panel());
+      ok(/Configurá tu contraseña/.test($('h1', panel()).textContent) && /no se carga ninguna información/.test(texto()), 'título y explicación'); ok(/Cuenta: ana/.test(texto()) && !/cardiolink\.local/.test(texto()), 'cuenta sin dominio técnico');
+      const r0 = panel().getBoundingClientRect(); ok(getComputedStyle(panel()).position === 'fixed' && r0.width >= innerWidth - 1 && r0.height >= innerHeight - 1, 'cubre toda la ventana'); ok(Number(getComputedStyle(panel()).zIndex) >= 10000, 'por encima de la aplicación');
+      const centro = document.elementFromPoint(r0.width / 2, 10); ok(panel().contains(centro), 'un clic sobre el contenido de fondo cae en el panel, no en la aplicación');
+      panel().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await dormir(40); ok(panel(), 'Escape no lo cierra'); ok(panel().contains(document.activeElement), 'foco dentro'); ok(!!$('[role=dialog][aria-modal=true]', panel()), 'rol de diálogo');
+      boton('Cerrar sesión').click(); const r = await p; ok(r.ok === false && r.motivo === 'salir', 'cerrar sesión desde el panel no habilita');
+    });
+    await t('PRIMER INGRESO · validación: dos campos, requisitos reales, coincidencia; Guardar deshabilitado hasta que todo está bien; mostrar/ocultar', async () => {
+      const s = servidor('pendiente_cambio_password'); const p = PI.verificar(s.cliente, { email: 'maria@cardiolink.local' }); await esperar(() => panel()); const nue = $('#clpi-nueva'); const rep = $('#clpi-rep'); const g = boton('Guardar y continuar');
+      ok($$('input[type=password]', panel()).length === 2 && g.disabled, 'dos campos y botón deshabilitado'); ok(/Al menos 10 caracteres/.test(texto()) && /Al menos una letra/.test(texto()) && /Al menos un número/.test(texto()) && /contraseñas demasiado comunes/.test(texto()), 'requisitos');
+      tipear(nue, 'corta1'); tipear(rep, 'corta1'); ok(g.disabled, 'débil'); tipear(nue, 'maria12345678'); tipear(rep, 'maria12345678'); ok(g.disabled && /nombre de usuario/.test(texto()), 'contiene el usuario'); tipear(nue, SECRETOS[0]); tipear(rep, SECRETOS[1]); ok(g.disabled && /no coinciden/.test(texto()), 'no coincide');
+      tipear(rep, SECRETOS[0]); ok(!g.disabled, 'habilitado'); const ver = $('#clpi-ver'); ver.checked = true; ver.dispatchEvent(new Event('change')); ok(nue.type === 'text' && rep.type === 'text', 'mostrar'); ver.checked = false; ver.dispatchEvent(new Event('change')); ok(nue.type === 'password', 'ocultar');
+      ok(acciones(s).length === 0, 'nada se envió todavía'); boton('Cerrar sesión').click(); await p;
+    });
+    await t('PRIMER INGRESO · éxito: pedido con SÓLO password_nueva; vuelve a verificar con el servidor; devuelve la contraseña a quien llama para la clave derivada; campos y panel limpios', async () => {
+      const s = servidor('pendiente_cambio_password'); const p = PI.verificar(s.cliente, { email: 'ana@cardiolink.local' }); await esperar(() => panel()); const nue = $('#clpi-nueva'); const rep = $('#clpi-rep'); tipear(nue, SECRETOS[0]); tipear(rep, SECRETOS[0]); boton('Guardar y continuar').click();
+      const r = await p; const a = acciones(s); ok(a.length === 1 && a[0].accion === 'cambiar_password_obligatorio' && JSON.stringify(a[0].claves) === JSON.stringify(['accion', 'password_nueva']), 'pedido: ' + JSON.stringify(a.map((x) => x.claves)));
+      ok(r.ok === true && r.estado === 'activa' && r.primerIngreso === true && r.password === SECRETOS[0], 'resultado'); const rpcs = log(s).filter((x) => x.rpc); ok(rpcs.length === 2, 'verificó antes y DESPUÉS del cambio: ' + rpcs.length);
+      ok(!panel() && nue.value === '' && rep.value === '', 'panel cerrado y campos vacíos'); ok(!document.body.innerText.includes(SECRETOS[0]) && ![...document.querySelectorAll('input')].some((i) => i.value.includes(SECRETOS[0])), 'la contraseña no queda en la página');
+      ok(window.__esp.storage.length === 0 && window.__esp.idb === 0 && !document.cookie, 'sin escrituras en almacenamiento/IndexedDB/cookies: ' + window.__esp.storage); ok(!window.__esp.consola.some((l) => SECRETOS.some((x) => l.includes(x))), 'sin contraseñas en la consola');
+    });
+    await t('PRIMER INGRESO · contraseña rechazada por el servidor (PASSWORD_DEBIL): mensaje claro, el panel sigue y los campos se pueden corregir', async () => {
+      const s = servidor('pendiente_cambio_password'); s.S.fallas.push({ status: 422, codigo: 'PASSWORD_DEBIL', mensaje: 'La contraseña es demasiado común.' }); const p = PI.verificar(s.cliente, { email: 'ana@cardiolink.local' }); await esperar(() => panel());
+      tipear($('#clpi-nueva'), SECRETOS[0]); tipear($('#clpi-rep'), SECRETOS[0]); boton('Guardar y continuar').click(); await esperar(() => /demasiado común/.test(texto())); ok(panel() && !$('#clpi-nueva').disabled && !$('#clpi-rep').disabled, 'panel vigente y editable'); ok(!!panel().querySelector('.cl-pi-estado[data-tipo=error]'), 'error visible');
+      tipear($('#clpi-nueva'), SECRETOS[1]); tipear($('#clpi-rep'), SECRETOS[1]); boton('Guardar y continuar').click(); const r = await p; ok(r.ok === true && r.password === SECRETOS[1], 'segundo intento correcto');
+    });
+    await t('PRIMER INGRESO · ERROR DE RED al guardar (resultado incierto): el panel sigue, avisa que reintentar es seguro y el reintento no duplica ni rompe nada', async () => {
+      const s = servidor('pendiente_cambio_password'); s.S.fallas.push('red'); const p = PI.verificar(s.cliente, { email: 'ana@cardiolink.local' }); await esperar(() => panel()); tipear($('#clpi-nueva'), SECRETOS[0]); tipear($('#clpi-rep'), SECRETOS[0]); boton('Guardar y continuar').click();
+      await esperar(() => /es seguro/.test(texto())); ok(/No hubo respuesta del servidor/.test(texto()) && /misma contraseña/.test(texto()), 'aviso'); ok(!$('#clpi-nueva').disabled, 'campos reabiertos'); boton('Guardar y continuar').click(); const r = await p; ok(r.ok === true, 'el reintento completa'); ok(acciones(s).length === 2, 'dos pedidos (el segundo es el reintento seguro)');
+    });
+    await t('PRIMER INGRESO · el servidor no confirma el cambio (sigue pendiente): NO se habilita; se pide reintentar', async () => {
+      const s = servidor('pendiente_cambio_password', { noConfirma: true }); const p = PI.verificar(s.cliente, { email: 'ana@cardiolink.local' }); await esperar(() => panel()); tipear($('#clpi-nueva'), SECRETOS[0]); tipear($('#clpi-rep'), SECRETOS[0]); boton('Guardar y continuar').click();
+      await esperar(() => /todavía no confirmó/.test(texto())); ok(panel(), 'el panel sigue'); const l = await Promise.race([p, dormir(120).then(() => 'esperando')]); ok(l === 'esperando', 'no se resolvió como habilitada'); boton('Cerrar sesión').click(); const r = await p; ok(r.ok === false, 'cerrar sesión: no habilita');
+    });
+    await t('PRIMER INGRESO · la contraseña temporal venció / fue restablecida / ya no hay cambio pendiente / sesión inválida mientras se escribía: no se habilita y se explica', async () => {
+      const casos = [[409, 'CREDENCIAL_VENCIDA', /venció/], [409, 'CREDENCIAL_CAMBIO_CONCURRENTE', /restablecida mientras tanto/], [409, 'SIN_CAMBIO_PENDIENTE', /ya no tiene un cambio pendiente/], [401, 'SESION_INVALIDA', /sesión ya no es válida/], [403, 'CUENTA_BLOQUEADA', /sesión ya no es válida/]];
+      for (const [st, cod, re] of casos) {
+        const s = servidor('pendiente_cambio_password'); s.S.fallas.push({ status: st, codigo: cod }); const p = PI.verificar(s.cliente, { email: 'ana@cardiolink.local' }); await esperar(() => panel()); tipear($('#clpi-nueva'), SECRETOS[0]); tipear($('#clpi-rep'), SECRETOS[0]); boton('Guardar y continuar').click();
+        const r = await p; ok(r.ok === false && re.test(r.mensaje) && !panel(), cod + ': ' + JSON.stringify(r));
+      }
+    });
+    await t('PRIMER INGRESO · el servidor pide REINGRESO: se renueva la sesión con la contraseña nueva; si no se puede, se pide ingresar de nuevo y no se habilita', async () => {
+      let s = servidor('pendiente_cambio_password', { reingreso: true }); let p = PI.verificar(s.cliente, { email: 'ana@cardiolink.local' }); await esperar(() => panel()); tipear($('#clpi-nueva'), SECRETOS[0]); tipear($('#clpi-rep'), SECRETOS[0]); boton('Guardar y continuar').click(); let r = await p;
+      ok(r.ok === true && r.password === SECRETOS[0] && log(s).some((x) => x.auth === 'signInWithPassword'), 'sesión renovada');
+      s = servidor('pendiente_cambio_password', { reingreso: true, signInFalla: true }); p = PI.verificar(s.cliente, { email: 'ana@cardiolink.local' }); await esperar(() => panel()); tipear($('#clpi-nueva'), SECRETOS[0]); tipear($('#clpi-rep'), SECRETOS[0]); boton('Guardar y continuar').click(); r = await p;
+      ok(r.ok === false && r.motivo === 'reingreso' && /Ingresá de nuevo con la contraseña nueva/.test(r.mensaje), 'falla de renovación: no se habilita');
+    });
+    await t('RECARGA / cierre y reapertura con el cambio interrumpido: la siguiente verificación vuelve a exigir el cambio (el estado vive en el servidor, no en el navegador)', async () => {
+      const s = servidor('pendiente_cambio_password'); let p = PI.verificar(s.cliente, { email: 'ana@cardiolink.local' }); await esperar(() => panel()); boton('Cerrar sesión').click(); let r = await p; ok(r.ok === false, 'se abandonó el cambio');
+      document.querySelectorAll('.cl-pi-overlay').forEach((n) => n.remove()); p = PI.verificar(s.cliente, { email: 'ana@cardiolink.local' }); await esperar(() => panel()); ok(/Configurá tu contraseña/.test(texto()), 'vuelve a aparecer el panel'); ok(window.__esp.storage.length === 0, 'sin almacenamiento local de ningún estado'); boton('Cerrar sesión').click(); await p;
+    });
+    await t('REINTENTO SEGURO tras un cambio ya aplicado en el servidor (se perdió la respuesta): la verificación siguiente ya ve la cuenta activa y no repite el cambio', async () => {
+      const s = servidor('pendiente_cambio_password'); s.S.estado = 'activa'; const r = await PI.verificar(s.cliente, { email: 'ana@cardiolink.local' }); ok(r.ok === true && !panel() && acciones(s).length === 0, 'habilita sin volver a pedir contraseña');
+    });
+
+    await t('perfilServidor: médico con profesional; médico sin profesional (null); administrador; sin rol (null); sin config.usuarios; no concede permisos por sí solo', async () => {
+      const m = PI.perfilServidor({ user: 'ana', login: 'ana', esMedico: true, professionalId: 'ana_perez', nombreMedico: 'Dra. Ana Pérez', especialidad: 'Cardiología' }); ok(m && m.rol === 'medico' && m.profesionalId === 'ana_perez' && m.nombre === 'Dra. Ana Pérez' && m.perfilServidor === true && m.id === 'backend_medico_ana_perez', 'médico');
+      ok(PI.perfilServidor({ user: 'x', esMedico: true, professionalId: '' }) === null, 'médico sin profesional vinculado: sin perfil inventado');
+      const a = PI.perfilServidor({ user: 'adm', login: 'adm', esAdminOwner: true }); ok(a && a.rol === 'admin' && a.nombre === 'adm' && a.perfilServidor === true, 'administrador'); ok(PI.perfilServidor({ user: 'sec' }) === null, 'secretaría o cuenta sin rol backend: se resuelve con el perfil mínimo existente'); ok(PI.perfilServidor() === null, 'sin contexto');
+      ok(!('permisos' in m) && !('rolBase' in m) && !('config' in m), 'el perfil no lleva permisos');
+    });
+    await t('seguridad de TODA la corrida: sin almacenamiento, IndexedDB, cookies ni contraseñas en consola; los pedidos sólo usan admin-users con campos permitidos', async () => {
+      ok(window.__esp.storage.length === 0 && window.__esp.idb === 0 && !document.cookie, 'almacenamiento: ' + window.__esp.storage.join(',')); ok(!window.__esp.consola.some((l) => SECRETOS.some((x) => l.includes(x))), 'consola limpia');
+    });
+    const f = res.filter((r) => !r.ok).length; out.insertAdjacentHTML('beforeend', `\n<b>${res.length - f}/${res.length} OK · ${f} falla(s)</b>\n`); window.__done = true;
+  })().catch((e) => { reg(false, 'EXCEPCIÓN GENERAL', e && e.stack || e); window.__done = true; });
+})();
+</script></body></html>

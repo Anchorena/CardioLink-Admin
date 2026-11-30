@@ -169,7 +169,16 @@ test('integración estática: ingreso migra por uid antes de aislar la caché; e
   const app = leer('app.js'), glue = leer('cardiolink-outbox-glue-v1.js');
   assert.equal((app.match(/await window\.cardiolinkSeguridadLocalV1\?\.alIniciarSesion\(usuarioSupabase\?\.id\)/g) || []).length, 2);
   assert.ok(app.indexOf('alIniciarSesion(usuarioSupabase?.id)') < app.indexOf('aislarCacheLocalPorUsuarioV1(usuarioSupabase?.id, adminOwner'));
-  assert.match(app, /recordarPassword\(password\)/);
+  // Contrato del ingreso (Bloque 4): el servidor confirma la cuenta ANTES de habilitar la sesión y la clave de sellado local se deriva de la contraseña que la persona VA A SEGUIR USANDO
+  // (la nueva si hubo cambio obligatorio; la escrita si no), una sola vez y recién después de verificar y asignar la sesión; nunca de la temporal.
+  const il = app.slice(app.indexOf('async function intentarLogin()'), app.indexOf('document.getElementById("btnLoginCardioLink").addEventListener'));
+  const iSign = il.indexOf('signInWithPassword'), iVer = il.indexOf('verificarPrimerIngresoV1('), iNo = il.indexOf('if (!verif.ok)'), iAsig = il.indexOf('usuarioSupabase = data.user'), iRec = il.indexOf('recordarPassword(verif.password || password)');
+  assert.ok(iSign >= 0 && iSign < iVer && iVer < iNo && iNo < iAsig && iAsig < iRec, 'orden: ingreso → verificación del servidor → rechazo si no es ok → asignar sesión → recordar la contraseña vigente');
+  assert.equal((il.match(/recordarPassword\(/g) || []).length, 1, 'una sola llamada: la contraseña vigente se recuerda una vez');
+  assert.match(il.slice(iNo, iAsig), /signOut\(\{ scope: 'local' \}\)[\s\S]*return;/, 'si el servidor no confirma, se cierra la sesión local y no se asigna usuario ni se recuerda contraseña');
+  const pi = leer('cardiolink-primer-ingreso-v1.js');
+  assert.match(pi, /resolve\(\{ ok: true, password: nueva, sesionNueva \}\)/, 'la contraseña devuelta es la NUEVA, solo tras confirmar el cambio');
+  assert.match(pi, /return \{ ok: true, estado: 'activa', password: r\.password, primerIngreso: true \}/, 'sin cambio obligatorio no se devuelve ninguna contraseña (se usa la escrita)');
   const c = app.slice(app.indexOf('async function cerrarSesionSupabase()'), app.indexOf('function agregarBotonCerrarSesion()'));
   assert.doesNotMatch(c, /elegirCierre|sellarConPassword|descartarTodoUsuario/, 'el cierre manual no pide sellar ni descartar');
   assert.match(c, /Quedan cambios sin guardar\. '\+\(conClave\?'Se conservarán protegidos hasta que vuelvas a ingresar\.':'Se conservarán en este equipo hasta que vuelvas a ingresar\.'\)/, 'no promete protección si no hay clave');

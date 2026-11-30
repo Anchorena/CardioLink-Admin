@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>QA · suite de Node ejecutada en el navegador</title>
+<style>body{font:13px/1.5 system-ui;margin:16px}pre{white-space:pre-wrap}</style></head>
+<body><h2>Suite de Node (<code id="n"></code>) ejecutada en el navegador</h2>
+<p>Este equipo no tiene Node: la suite se ejecuta con un adaptador mínimo (assert, fs, path, require) que lee los archivos por HTTP. Uso: <code>ejecutar-suite-node.html?suite=tests/usuarios-permisos-v1.js</code> con el repositorio servido desde su raíz.</p>
+<pre id="out">cargando…</pre>
+<script>
+const suite = new URLSearchParams(location.search).get('suite') || 'tests/usuarios-permisos-v1.js';
+document.getElementById('n').textContent = suite; const out = document.getElementById('out'); out.textContent = ''; const lineas = []; window.__lineas = lineas; window.__done = false;
+const linea = (t) => { lineas.push(t); out.textContent += t + '\n'; };
+const leerSync = (p) => { const x = new XMLHttpRequest(); x.open('GET', '/' + String(p).replace(/^\/+/, '') + '?' + Date.now(), false); x.send(); if (x.status !== 200) throw new Error('ENOENT ' + p); return x.responseText; };
+const norm = (p) => { const partes = []; for (const s of String(p).split('/')) { if (!s || s === '.') continue; if (s === '..') partes.pop(); else partes.push(s); } return '/' + partes.join('/'); };
+const path = { join: (...a) => norm(a.join('/')), resolve: (...a) => norm(a.join('/')) };
+const fs = { readFileSync: (p) => leerSync(p), existsSync: (p) => { try { leerSync(p); return true; } catch (_e) { return false; } }, readdirSync: (p) => { const x = new XMLHttpRequest(); x.open('GET', '/' + String(p).replace(/^\/+|\/+$/g, '') + '/', false); x.send(); if (x.status !== 200) throw new Error('ENOENT ' + p); return [...x.responseText.matchAll(/<a href="([^"?#]+?)\/?">/g)].map((m) => decodeURIComponent(m[1])).filter((n) => n && n !== '..'); } };   // lista el directorio con el listado del servidor estático (sólo para las suites que enumeran archivos)
+const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const fallo = (m, d) => { const e = new Error(m || d); e.name = 'AssertionError'; return e; };
+const assert = { ok: (v, m) => { if (!v) throw fallo(m, 'ok'); }, equal: (a, b, m) => { if (a !== b) throw fallo(m, 'esperado ' + JSON.stringify(b) + ' y fue ' + JSON.stringify(a)); }, notEqual: (a, b, m) => { if (a === b) throw fallo(m, 'iguales'); },
+  deepEqual: (a, b, m) => { if (!eq(a, b)) throw fallo(m, 'esperado ' + JSON.stringify(b) + ' y fue ' + JSON.stringify(a)); }, match: (s, re, m) => { if (!re.test(s)) throw fallo(m, 'no coincide ' + re); },
+  doesNotMatch: (s, re, m) => { if (re.test(s)) throw fallo(m, 'coincide ' + re); }, strictEqual: (a, b, m) => { if (a !== b) throw fallo(m, 'esperado ' + JSON.stringify(b) + ' y fue ' + JSON.stringify(a)); }, notDeepEqual: (a, b, m) => { if (eq(a, b)) throw fallo(m, 'iguales'); },
+  throws: (f, re, m) => { let ok = false; try { f(); } catch (e) { ok = !re || re.test(String(e && e.message)); } if (!ok) throw fallo(m, 'no lanzó lo esperado'); } };
+const cargados = {};
+// node:vm mínimo (aproximación): el código se evalúa con `with(sandbox)`; sirve para las suites que ejecutan un módulo contra un sandbox de objetos simulados. NO reemplaza a Node real (no hay contextos aislados).
+const vmMinimo = { createContext: (sb) => sb, runInContext: (code, sb) => new Function('__sb', 'with (__sb) { return eval(arguments[1]); }')(sb, String(code)), runInNewContext: (code, sb) => vmMinimo.runInContext(code, sb || {}) };
+function req(n) {
+  if (n === 'node:assert/strict' || n === 'node:assert') return assert; if (n === 'node:fs') return fs; if (n === 'node:path') return path;
+  if (n === 'node:vm') return vmMinimo;
+  const p = norm(n); if (cargados[p]) return cargados[p].exports; const mod = { exports: {} }; cargados[p] = mod; new Function('module', 'exports', 'require', leerSync(p))(mod, mod.exports, req); return mod.exports;
+}
+const consola = { log: (...a) => linea(a.join(' ')), error: (...a) => linea(a.join(' ')), warn: (...a) => linea(a.join(' ')) };
+window.__resumen = [];
+for (const una of suite.split(',')) {   // varias suites separadas por coma: se ejecutan una tras otra y se resume cada una
+  const antes = lineas.length; let exc = null;
+  try {
+    const src = leerSync(una); const proceso = { exit: (c) => { if (c) linea('EXIT ' + c); } };
+    new Function('require', 'module', 'exports', '__dirname', '__filename', 'console', 'process', src)(req, { exports: {} }, {}, path.join('/', una, '..'), '/' + una, consola, proceso);
+  } catch (e) { exc = (e && e.message) || String(e); linea('EXCEPCIÓN en ' + una + ': ' + exc); }
+  const mias = lineas.slice(antes); window.__resumen.push({ suite: una, ok: mias.filter((l) => /^(✓|\s*OK\s|PASS)/.test(l)).length, mal: mias.filter((l) => /^(✗|\s*FALLA|FAIL|EXIT|EXCEPCIÓN)/.test(l)).length, exc });
+}
+window.__done = true;
+</script></body></html>

@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>QA · lista de mutaciones de la interfaz y su aplicabilidad</title></head>
+<body><h3>Mutaciones de la interfaz: índice, descripción y si el texto a mutar aparece EXACTAMENTE una vez</h3><pre id="out">cargando…</pre>
+<script>
+(function () {
+  const out = document.getElementById('out'); out.textContent = '';
+  const get = (u) => { const x = new XMLHttpRequest(); x.open('GET', u + '?' + Date.now(), false); x.send(); return x.responseText; };
+  const m = get('ui-usuarios-cargador.js').match(/const MUTACIONES = window\.UI_MUTACIONES = (\[[\s\S]*?\n  \]);/); const MUT = (0, eval)(m[1]); const src = get('../../cardiolink-usuarios-permisos-v1.js');
+  MUT.forEach((e, i) => { const n = src.split(e[1]).length - 1; out.textContent += `${i}\t${n === 1 ? 'aplicable' : 'NO APLICABLE (' + n + ')'}\t${e[0].slice(0, 90)}\n`; });
+  out.textContent += 'total ' + MUT.length;
+})();
+</script></body></html>

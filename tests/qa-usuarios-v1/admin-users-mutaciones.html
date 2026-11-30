@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>QA · admin-users · pruebas por mutación</title>
+<style>body{font:13px/1.5 system-ui;margin:16px}pre{white-space:pre-wrap}.ok{color:#166534}.fail{color:#b91c1c;font-weight:700}</style></head>
+<body><h2>admin-users · pruebas por mutación (debilitar una defensa del código DEBE hacer fallar la suite)</h2><pre id="out">cargando…</pre>
+<script type="module">
+import { PGlite } from 'https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.2.17/dist/index.js';
+import { crearEntorno } from './admin-users-entorno.mjs';
+import { correr } from './admin-users-casos.mjs';
+import { reservas } from './admin-users-casos-reservas.mjs';
+import { revocacionFinal } from './admin-users-casos-revocacion-final.mjs';
+const out = document.getElementById('out'); const results = []; window.__results = results; window.__done = false;
+const log = (ok, name, extra) => { results.push({ ok, name, extra: extra || '' }); out.innerHTML += `\n<span class="${ok ? 'ok' : 'fail'}">${ok ? 'OK  ' : 'FALLA'}</span> ${name}${extra ? ' — ' + String(extra).slice(0, 200) : ''}`; };
+const texto = async (f) => (await fetch(f + '?' + Date.now())).text();
+const CORE = await texto('../../supabase/functions/admin-users/core.mjs');
+const MUT = [
+  ['se omite la comprobación de administrador del servidor', "if (def.admin && (await deps.esAdmin(jwt)) !== true)", "if (false && def.admin && (await deps.esAdmin(jwt)) !== true)"],
+  ['el esquema aceptaría claves desconocidas (por ejemplo un actor en el cuerpo)', "if (k !== 'accion' && !(k in def.claves)) return { ok: false, campo: k };", ""],
+  ['se aceptaría un token anterior al restablecimiento', "if (!iat || iat * 1000 < new Date(cred.emitida_en).getTime() - 1000) return falla('SESION_ANTERIOR');", ""],
+  ['se aceptaría la contraseña temporal como contraseña nueva', "return { error: 'PASSWORD_IGUAL_TEMPORAL' };\n        }\n        if (u.error.code === 'weak_password')", "return { ok: true, sessionId: ctx.claims.session_id, repetido: true };\n        }\n        if (u.error.code === 'weak_password')"],
+  ['no se compensaría la cuenta de Auth creada ante un fallo del SQL', "if (creadaAhora) {                                                         // sólo", "if (false) {                                                         // sólo"],
+  ['se adoptaría una cuenta ajena con el mismo correo', "u.app_metadata.cardiolink_solicitud !== b.solicitud_id", "false"],
+  ['desactivar no bloquearía la cuenta en Auth', "{ ban_duration: BAN_LARGO }", "{}"],
+  ['la contraseña temporal se registraría en el log', "await eventoAuth(actor, usuario.id, 'auth_usuario_creado', true,", "log({ paso: password }); await eventoAuth(actor, usuario.id, 'auth_usuario_creado', true,"],
+  ['las respuestas podrían cachearse', "'Cache-Control': 'no-store, max-age=0'", "'X-Sin-Cache': 'no'"],
+  ['no se cerrarían las otras sesiones si Auth no lo hace', "if (k.error && k.error.hint === 'SESIONES_ANTERIORES') {", "if (false) {"],
+  ['no habría límite de intentos por actor', "if (!limitador.permitir('actor:' + cuerpo.accion + ':' + u.id, def.limite[0], def.limite[1]))", "if (false)"],
+  ['una solicitud repetida reciente tocaría Auth otra vez (sin ALTA_EN_CURSO)', "edad < ventanaMs) return falla('ALTA_EN_CURSO'", "false) return falla('ALTA_EN_CURSO'"],
+  ['una repetida que falla cancelaría la reserva de la operación original', "if (!esReplay) await rpc('cardiolink_usuario_alta_cancelar_v1'", "await rpc('cardiolink_usuario_alta_cancelar_v1'"],
+  ['cualquier 55000 sin HINT conocido se trataría como conflicto de revisión', "if (code === 'TIMEOUT') return 'TIEMPO_AGOTADO';", "if (code === 'TIMEOUT') return 'TIEMPO_AGOTADO'; if (code === '55000' || code === '40001') return 'REVISION';"],
+  ['se agotaría el presupuesto por solicitud sin detener la ejecución (sin vigilar)', "const vigilar = (ctx) => { if (ahoraMs() > ctx.hasta) throw new TiempoAgotado('presupuesto'); };", "const vigilar = (ctx) => {};"],
+  ['no se verificaría el estado real de Auth antes de recuperar (cuenta ya usada o anterior a la reserva)', "if (u.last_sign_in_at || (u.created_at && new Date(u.created_at).getTime() < creadaReserva - 5000)) {", "if (false) {"],
+  ['no se releería la reserva antes de pisar la contraseña de una recuperación', "if (r2.data && r2.data.estado === 'confirmada') return yaConfirmada(res.email);", ""],
+  ['un timeout de createUser se trataría como fallo (cancelaría la reserva)', "if (c.error && c.error.code === 'TIMEOUT') return tiempo();", ""],
+  ['la ventana de recuperación no se aplicaría', "if (Number.isFinite(edad) && edad < ventanaMs) return falla('ALTA_EN_CURSO'", "if (false) return falla('ALTA_EN_CURSO'"],
+  ['el tope de espera de Auth no se aplicaría', "setTimeout(() => res(vacio), cfg.topeAuthMs)", "setTimeout(() => res(vacio), cfg.topeAuthMs * 1000)"],
+  ['una ejecución que perdió la concesión tocaría Auth igualmente (sin verificar la propiedad)', "if (!intento) return { ok: true };", "return { ok: true };", 'lease'],
+  ['una repetida cuya concesión llega después de que otra ejecución completó el alta devolvería 409 ESTADO (sin releer)', "if (mapearErrorSql(l.error) === 'ESTADO') {", "if (false) {", 'lease'],
+  ['la concesión atómica no bloquearía un segundo intento (con SQL de concesión)', "if (!l.data || l.data.puede !== true || !l.data.intento_id) return falla('ALTA_EN_CURSO'", "if (false) return falla('ALTA_EN_CURSO'", 'lease'],
+  ['la revocación final no se repetiría después de actualizar la contraseña en Auth', "if (cfg.revocacionFinal !== false) {", "if (false) {", 'rf'],
+  ['se entregaría la contraseña aunque la revocación final no se confirme', "if (f.error || !f.data || f.data.ok !== true) {", "if (false) {", 'rf'],
+  ['la revocación final se pediría con una revisión equivocada (la anterior a la emisión)', "p_revision_esperada: extra.revision, p_motivo: 'revocación final", "p_revision_esperada: extra.revision - 1, p_motivo: 'revocación final", 'rf'],
+  ['se aceptarían acciones heredadas como __proto__', "if (typeof accion !== 'string' || !Object.prototype.hasOwnProperty.call(ACCIONES, accion)) return { ok: false, campo: 'accion' };", ""]
+];
+try {
+  for (const [desc, de, a, modo] of MUT) {
+    if (CORE.split(de).length !== 2) { log(false, 'mutación no aplicable (texto no encontrado o repetido): ' + desc); continue; }
+    const url = URL.createObjectURL(new Blob([CORE.replace(de, a)], { type: 'text/javascript' })); const mod = await import(url);
+    const ent = await crearEntorno({ PGlite, texto, P: '../../docs/propuestas/pending_review_', core: mod, lease: modo === 'lease', sesiones: modo === 'rf' }); const fallas = [];
+    try { if (modo === 'rf') await revocacionFinal(ent, (ok, nombre) => { if (!ok) fallas.push(nombre.slice(0, 40)); }, { prefijo: 'qa6m' }); else if (modo === 'lease') await reservas(ent, (ok, nombre) => { if (!ok) fallas.push(nombre.slice(0, 40)); }, { lease: true, prefijo: 'qa4m' }); else await correr(ent, (ok, nombre) => { if (!ok) fallas.push(nombre.slice(0, 40)); }, mod); } catch (e) { fallas.push('EXCEPCIÓN ' + (e.message || e)); }
+    log(fallas.length > 0, 'negativo: si ' + desc + ', la suite FALLA', fallas.slice(0, 3).join(' | '));
+  }
+} catch (e) { log(false, 'EXCEPCIÓN GENERAL', e.stack || e.message || String(e)); }
+const f = results.filter((r) => !r.ok).length; out.innerHTML += `\n\n<b>${results.length - f}/${results.length} OK · ${f} falla(s)</b>`; window.__done = true;
+</script></body></html>

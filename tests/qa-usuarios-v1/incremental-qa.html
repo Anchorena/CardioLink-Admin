@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>QA · incremental 40001 → 55000 · Gestión de usuarios V1</title>
+<style>body{font:13px/1.5 system-ui;margin:16px}pre{white-space:pre-wrap}.ok{color:#166534}.fail{color:#b91c1c;font-weight:700}</style></head>
+<body><h2>QA local del SQL INCREMENTAL (conflictos de revisión 40001 → 55000) sobre PostgreSQL real (PGlite)</h2>
+<p>Parte del Bloque 1 tal como está aplicado en STAGING (maestro con el 40001 original, reconstruido) y prueba: checks, ensayo reversible, aplicación, equivalencia exacta con el maestro corregido, rollback, precondiciones y mutaciones.</p><pre id="out">cargando…</pre>
+<script type="module">
+import { PGlite } from 'https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.2.17/dist/index.js';
+const out = document.getElementById('out'); const results = []; window.__results = results; window.__done = false;
+const log = (ok, name, extra) => { results.push({ ok, name, extra: extra || '' }); out.innerHTML += `\n<span class="${ok ? 'ok' : 'fail'}">${ok ? 'OK  ' : 'FALLA'}</span> ${name}${extra ? ' — ' + String(extra).slice(0, 260) : ''}`; };
+const texto = async (f) => (await fetch(f + '?' + Date.now())).text();
+const P = '../../docs/propuestas/pending_review_';
+let db; const q = (s) => db.query(s).then((r) => r.rows);
+async function t(n, fn) { try { const r = await fn(); log(true, n, typeof r === 'string' ? r : ''); } catch (e) { log(false, n, e.message || String(e)); } }
+async function err(fn) { try { await fn(); return null; } catch (e) { try { await db.exec('rollback'); } catch (_e) { /* sin transacción */ } return String(e.message || e); } }
+const aserta = (c, m) => { if (!c) throw new Error('FALLA ' + m); };
+async function base(sqlBloque1) { db = new PGlite(); await db.exec(await texto('stubs.sql')); await db.exec(await texto(P + 'seguridad_clinica_v1_p1_asociaciones.sql')); await db.exec(await texto('stubs_post_p1.sql')); await db.exec('create table public.cardiolink_pacientes (id text primary key);   -- stub: en STAGING existe (el ensayo cuenta pacientes antes/después)'); if (sqlBloque1) await db.exec(sqlBloque1); return db; }
+const hashes = () => q(`select proname, md5(prosrc) h, proacl::text acl from pg_proc where pronamespace = 'public'::regnamespace and proname in ('cardiolink_usuario_estado_v1','cardiolink_usuario_credencial_emitir_v1','cardiolink_usuario_credencial_confirmar_v1') order by 1`).then((r) => JSON.stringify(r));
+try {
+  const MAESTRO = await texto(P + 'usuarios_v1.sql'); const ANTERIOR = MAESTRO.replace(/ERRCODE = '55000', HINT = '(REVISION|CREDENCIAL_CAMBIO)'/g, "ERRCODE = '40001', HINT = '$1'");
+  const INCR = await texto(P + 'usuarios_v1_incr_revision_55000.sql'), RB = await texto(P + 'usuarios_v1_incr_revision_55000_rollback.sql'), CHK = await texto(P + 'usuarios_v1_incr_revision_55000_checks.sql'), CHKM = await texto(P + 'usuarios_v1_checks.sql'), ENS = await texto(P + 'usuarios_v1_incr_revision_55000_ensayo_reversible.sql');
+  const hashesMaestro = await (async () => { await base(MAESTRO); return hashes(); })();            // referencia: Bloque 1 maestro corregido aplicado de cero
+  await t('I0 el maestro corregido no contiene 40001 y el "anterior" reconstruido tiene exactamente 5 conflictos', async () => { aserta(!/ERRCODE = '40001'/.test(MAESTRO), 'maestro con 40001'); aserta((ANTERIOR.match(/ERRCODE = '40001'/g) || []).length === 5, 'esperaba 5 en el anterior'); });
+  await base(ANTERIOR); const hashesAnterior = await hashes();
+  await t('I1 checks sobre el Bloque 1 anterior: estado = anterior_40001 y 3 funciones con 40001 (maestro y incremental coinciden)', async () => {
+    const a = (await q(CHK))[0].checks_incr_revision_55000, b = (await q(CHKM))[0].checks_usuarios_v1;
+    aserta(a.estado === 'anterior_40001' && a.funciones_con_40001 === 3 && a.funciones_modulo === 25 && a.bloque1_aplicado === true, JSON.stringify(a)); aserta(b.revision_sqlstate === 'anterior_40001', JSON.stringify(b.revision_sqlstate)); return JSON.stringify(a); });
+  await t('I2 ensayo reversible: termina con ENSAYO_INCR_OK y no deja nada (hashes idénticos)', async () => {
+    const m = await err(() => db.exec(ENS)); aserta(m && /ENSAYO_INCR_OK/.test(m), 'no dio ENSAYO_INCR_OK: ' + (m || 'sin error').slice(0, 300));
+    aserta((await hashes()) === hashesAnterior, 'el ensayo dejó cambios'); aserta((await q("select count(*)::int c from auth.users where email like 'qa4s%'"))[0].c === 0, 'residuos sintéticos'); return (m.match(/ENSAYO_INCR_OK: \d+ bloques/) || [''])[0]; });
+  await t('I3 mutación: si el incremental NO cambiara el código (sigue 40001), el ensayo FALLA', async () => {
+    const mut = ENS.replace("ERRCODE = '55000', HINT = 'REVISION'", "ERRCODE = '40001', HINT = 'REVISION'"); aserta(mut !== ENS, 'mutación no aplicable'); const m = await err(() => db.exec(mut)); aserta(m && !/ENSAYO_INCR_OK/.test(m) && /FALLA|Postcondición|Precondición/.test(m), 'debía fallar: ' + (m || '').slice(0, 200)); return m.slice(0, 90); });
+  await t('I4 mutación: si el rollback restaurara un código distinto del original, el ensayo FALLA', async () => {
+    const mut = ENS.replace("WHEN 'x' THEN", 'WHEN ').replace(/(CREATE OR REPLACE FUNCTION public\.cardiolink_usuario_estado_v1[\s\S]*?)ERRCODE = '40001', HINT = 'REVISION'/, "$1ERRCODE = '22023', HINT = 'REVISION'"); aserta(mut !== ENS, 'mutación no aplicable'); const m = await err(() => db.exec(mut)); aserta(m && !/ENSAYO_INCR_OK/.test(m), 'debía fallar'); return m.slice(0, 90); });
+  await t('I5 aplicar el incremental REAL: estado corregido_55000, sin 40001, y las 3 funciones IDÉNTICAS (código y privilegios) a las del maestro corregido', async () => {
+    await db.exec(INCR); const a = (await q(CHK))[0].checks_incr_revision_55000; aserta(a.estado === 'corregido_55000' && a.funciones_con_40001 === 0 && a.funciones_modulo === 25, JSON.stringify(a)); aserta((await hashes()) === hashesMaestro, 'difiere del maestro corregido');
+    const c = (await q(CHKM))[0].checks_usuarios_v1; aserta(c.revision_sqlstate === 'corregido_55000' && c.grants_ok === true && c.search_path_fijo_en_todas === true && c.funciones === 25, JSON.stringify(c)); });
+  await t('I6 re-aplicar se rechaza ("ya está aplicada") y no cambia nada', async () => { const m = await err(() => db.exec(INCR)); aserta(m && /ya está aplicada/.test(m), m); });
+  await t('I7 rollback: restaura EXACTAMENTE el código y los privilegios originales; se puede volver a aplicar', async () => {
+    await db.exec(RB); aserta((await hashes()) === hashesAnterior, 'no restauró el original'); aserta((await q(CHK))[0].checks_incr_revision_55000.estado === 'anterior_40001', 'estado'); await db.exec(INCR); aserta((await hashes()) === hashesMaestro, 'reaplicar'); });
+  await t('I8 rollback fuera de lugar: si las funciones no están corregidas, se NIEGA', async () => { await db.exec(RB); const m = await err(() => db.exec(RB)); aserta(m && /Rollback abortado/.test(m), m); });
+  await t('I9 precondición: si una función fue modificada a mano (md5 distinto), el incremental se NIEGA y no cambia nada', async () => {
+    await db.exec(`CREATE OR REPLACE FUNCTION public.cardiolink_usuario_estado_v1(p_actor uuid, p_user_id uuid, p_activo boolean, p_revision_esperada integer, p_motivo text DEFAULT NULL) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $f$ BEGIN RETURN jsonb_build_object('ok', false); END $f$;`);
+    const m = await err(() => db.exec(INCR)); aserta(m && /no es la versión esperada/.test(m), m); aserta((await q(CHK))[0].checks_incr_revision_55000.estado === 'otro', 'el check debe informar "otro"'); });
+  await t('I10 precondición: sin el Bloque 1 aplicado, el incremental se NIEGA', async () => { await base(null); const m = await err(() => db.exec(INCR)); aserta(m && /Bloque 1 no está aplicado/.test(m), m); });
+} catch (e) { log(false, 'EXCEPCIÓN GENERAL', e.stack || e.message || String(e)); }
+const f = results.filter((r) => !r.ok).length; out.innerHTML += `\n\n<b>${results.length - f}/${results.length} OK · ${f} falla(s)</b>`; window.__done = true;
+</script></body></html>
