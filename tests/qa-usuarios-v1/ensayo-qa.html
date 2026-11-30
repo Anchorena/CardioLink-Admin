@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>QA · Ensayo reversible generado · Gestión de usuarios V1</title>
+<style>body{font:13px/1.5 system-ui;margin:16px}pre{white-space:pre-wrap}.ok{color:#166534}.fail{color:#b91c1c;font-weight:700}</style></head>
+<body><h2>Ensayo reversible GENERADO (el que se pegaría en el SQL Editor) ejecutado en PostgreSQL real (PGlite) sobre los stubs</h2><pre id="out">cargando…</pre>
+<script type="module">
+import { PGlite } from 'https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.2.17/dist/index.js';
+const out = document.getElementById('out'); const results = []; window.__results = results; window.__done = false;
+const log = (ok, name, extra) => { results.push({ ok, name, extra: extra || '' }); out.innerHTML += `\n<span class="${ok ? 'ok' : 'fail'}">${ok ? 'OK  ' : 'FALLA'}</span> ${name}${extra ? ' — ' + extra : ''}`; };
+const text = async (f) => (await fetch(f + '?' + Date.now())).text();
+const P = '../../docs/propuestas/pending_review_';
+async function base() { const db = new PGlite(); await db.exec(await text('stubs.sql')); await db.exec(await text(P + 'seguridad_clinica_v1_p1_asociaciones.sql')); await db.exec(await text('stubs_post_p1.sql')); return db; }
+const SNAP = `select
+  (select md5(coalesce(string_agg(concat_ws('~', tablename, policyname, cmd, permissive, roles::text, qual, with_check), '|' order by tablename, policyname), '')) from pg_policies where schemaname='public') pol,
+  (select md5(coalesce(string_agg(relname || ':' || coalesce(relacl::text, ''), '|' order by relname), '')) from pg_class where relnamespace='public'::regnamespace and relkind='r') acl,
+  (select md5(coalesce(string_agg(oid::regprocedure::text || md5(prosrc) || coalesce(proacl::text,''), '|' order by oid::regprocedure::text), '')) from pg_proc where pronamespace='public'::regnamespace) fn,
+  (select count(*)::int from public.cardiolink_user_roles) roles, (select count(*)::int from auth.users) usuarios,
+  (select md5(payload::text) from public.cardiolink_atenciones where id='__cardiolink_config_v1') cfg`;
+try {
+  const ENSAYO = await text(P + 'usuarios_v1_ensayo_reversible.sql');
+  { const db = await base(); const antes = JSON.stringify((await db.query(SNAP)).rows[0]);
+    let msg = null; try { await db.exec(ENSAYO); } catch (e) { msg = String(e.message || e); }
+    try { await db.exec('rollback'); } catch (e) {}
+    const desp = JSON.stringify((await db.query(SNAP)).rows[0]);
+    log(!!msg && /^ENSAYO_USUARIOS_OK: \d+ bloques/.test(msg), 'el ensayo termina con ENSAYO_USUARIOS_OK', (msg || 'sin error').slice(0, 170));
+    log(antes === desp, 'la base queda EXACTAMENTE como estaba (políticas, privilegios, funciones, roles, cuentas de Auth y configuración legacy)', antes === desp ? '' : antes + ' ≠ ' + desp);
+    const hay = (await db.query(`select (select count(*)::int from pg_tables where schemaname='public' and tablename like 'cardiolink\\_usuarios\\_%') t, (select count(*)::int from auth.users where email ilike 'qa1u\\_%') u`)).rows[0];
+    log(hay.t === 0 && hay.u === 0, 'no quedan tablas del módulo ni cuentas sintéticas qa1u_*', JSON.stringify(hay)); }
+  // Negativo 1: el ensayo debe ABORTAR si el Bloque 1 ya estaba aplicado
+  { const db = await base(); await db.exec(await text(P + 'usuarios_v1.sql')); let msg = null; try { await db.exec(ENSAYO); } catch (e) { msg = String(e.message || e); }
+    log(!!msg && !/ENSAYO_USUARIOS_OK/.test(msg) && /ya está aplicado/.test(msg), 'negativo: con el Bloque 1 ya aplicado, el ensayo aborta (no da éxito)', (msg || '').slice(0, 100)); }
+  // Negativo 2: una función de servicio expuesta a authenticated debe ser DETECTADA por el ensayo
+  { const db = await base(); let E = ENSAYO.replace("GRANT EXECUTE ON FUNCTION public.cardiolink_usuarios_historial_v1(uuid, integer) TO authenticated;", "GRANT EXECUTE ON FUNCTION public.cardiolink_usuarios_historial_v1(uuid, integer) TO authenticated;\nGRANT EXECUTE ON FUNCTION public.cardiolink_usuario_estado_v1(uuid, uuid, boolean, integer, text) TO authenticated;");
+    let msg = null; try { await db.exec(E); } catch (e) { msg = String(e.message || e); }
+    log(!!msg && /Postcondición|FALLA/.test(msg) && !/ENSAYO_USUARIOS_OK/.test(msg), 'negativo: una función de escritura expuesta a authenticated es DETECTADA', (msg || '').slice(0, 130)); }
+  // Negativo 3: si el rol del actor no se revalidara (actor_ok siempre verdadero), la suite lo detecta
+  { const db = await base(); let E = ENSAYO.replace("SELECT p_actor IS NOT NULL AND EXISTS (SELECT 1 FROM public.cardiolink_user_roles r WHERE r.user_id = p_actor AND r.active IS TRUE AND r.base_role IN ('owner', 'admin'))", "SELECT true");
+    let msg = null; try { await db.exec(E); } catch (e) { msg = String(e.message || e); }
+    log(!!msg && /FALLA/.test(msg) && !/ENSAYO_USUARIOS_OK/.test(msg), 'negativo: sin la revalidación del actor en SQL, la suite FALLA', (msg || '').slice(0, 130)); }
+  // Negativo 4: si una cuenta nueva naciera ACTIVA (sin el cambio obligatorio del lado servidor), la suite lo detecta
+  { const db = await base(); let E = ENSAYO.replace("VALUES (p_user_id, lower(v.email), v.base_role, false, v.professional_id, p_actor, p_actor);", "VALUES (p_user_id, lower(v.email), v.base_role, true, v.professional_id, p_actor, p_actor);");
+    let msg = null; try { await db.exec(E); } catch (e) { msg = String(e.message || e); }
+    log(!!msg && /FALLA/.test(msg) && !/ENSAYO_USUARIOS_OK/.test(msg), 'negativo: si la cuenta nueva naciera activa, la suite FALLA', (msg || '').slice(0, 130)); }
+  // Negativos 5-7: mutaciones de seguridad que la suite DEBE detectar (adopción de cuentas anteriores, confirmación del correo, protección de owner/admin)
+  const MUT = [
+    ['una cuenta de Auth anterior a la reserva se adoptaría', "IF au.created_at < v.creada_en THEN", "IF false THEN"],
+    ['la incorporación no exigiría reescribir el correo', "IF lower(btrim(coalesce(p_email_confirmado, ''))) <> lower(au.email) THEN", "IF false THEN"],
+    ['las cuentas owner/admin se podrían activar/desactivar', "IF r.base_role IN ('owner', 'admin') OR p_user_id = p_actor THEN RAISE EXCEPTION 'Cuenta protegida: no se modifica", "IF false THEN RAISE EXCEPTION 'Cuenta protegida: no se modifica"],
+    ['una sesión anterior al restablecimiento podría confirmar el cambio', "IF v_sc < c.emitida_en THEN", "IF false THEN"],
+    ['la confirmación aceptaría una emisión vieja (carrera con un nuevo restablecimiento)', "IF p_emision <> c.emision_id THEN", "IF false THEN"],
+    ['quedarían sesiones anteriores vivas al habilitar la cuenta', "IF EXISTS (SELECT 1 FROM auth.sessions o WHERE", "IF false AND EXISTS (SELECT 1 FROM auth.sessions o WHERE"],
+    ['no se respetaría el enfriamiento posterior a un restablecimiento', "IF now() < c.activable_desde THEN", "IF false THEN"],
+    ['se adoptaría una cuenta de Auth no vinculada a la solicitud', "IF au.raw_app_meta_data ->> 'cardiolink_solicitud' IS DISTINCT FROM p_solicitud::text THEN", "IF false THEN"],
+    ['una solicitud cancelada o vencida podría reutilizarse', "IF v_prev.estado IN ('cancelada', 'vencida') THEN RAISE EXCEPTION", "IF false THEN RAISE EXCEPTION"],
+    ['la estructura permitiría confundir "vencida" con "pendiente"', "WHEN coalesce(p_debe_cambiar, false) AND coalesce(p_activar_al_confirmar, false) AND p_expira_en < now() THEN 'password_temporal_vencida'", "WHEN false THEN 'password_temporal_vencida'"],
+    ['la ventana residual del JWT no se calcularía', "IF v_ult IS NOT NULL THEN v_act := greatest(v_act, v_ult + make_interval(secs => p_jwt_exp_seg)); END IF;", "IF false THEN NULL; END IF;"],
+    ['una contraseña temporal vencida se aceptaría', "IF c.expira_en < now() THEN RAISE EXCEPTION 'La contraseña temporal venció", "IF false THEN RAISE EXCEPTION 'La contraseña temporal venció"],
+    ['un cambio con revisión vieja se aplicaría', "IF p_revision_esperada IS NULL OR r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '55000', HINT = 'REVISION'; END IF;\n    PERFORM public.cardiolink_usuarios_ctx_v1(p_actor, 'servicio', NULL, p_motivo);\n    UPDATE public.cardiolink_user_roles SET active = true", "PERFORM public.cardiolink_usuarios_ctx_v1(p_actor, 'servicio', NULL, p_motivo);\n    UPDATE public.cardiolink_user_roles SET active = true"]];
+  for (const [desc, de, a] of MUT) {
+    const db = await base(); if (!ENSAYO.includes(de)) { log(false, 'mutación no aplicable (texto no encontrado): ' + desc); continue; }
+    const E = ENSAYO.replace(de, a); let msg = null; try { await db.exec(E); } catch (e) { msg = String(e.message || e); }
+    log(!!msg && /FALLA/.test(msg) && !/ENSAYO_USUARIOS_OK/.test(msg), 'negativo: si ' + desc + ', la suite FALLA', (msg || '').slice(0, 110));
+  }
+} catch (e) { log(false, 'EXCEPCIÓN GENERAL', e.message || String(e)); }
+const fallas = results.filter((r) => !r.ok).length;
+out.innerHTML += `\n\n<b>${results.length - fallas}/${results.length} OK · ${fallas} falla(s)</b>`; window.__done = true;
+</script></body></html>

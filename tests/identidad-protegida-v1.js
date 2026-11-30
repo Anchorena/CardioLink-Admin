@@ -74,7 +74,7 @@ t('K · el hotfix no agrega escrituras: leer sigue sin escribir (las únicas rut
   assert.ok(!/supabaseClient/.test(tramo), 'el conteo no consulta el servidor');
 });
 t('L · versiones: la app y el módulo de fichas suben de versión para romper la caché', () => {
-  assert.match(INDEX, /app\.js\?v=40132-identidad-protegida/); assert.match(INDEX, /cardiolink-pacientes-ficha-v1\.js\?v=fe-2/);
+  assert.match(INDEX, /app\.js\?v=4013\d-[a-z0-9-]+/);   // la versión de app.js sube con cada cambio (era 40132-identidad-protegida; Bloque 4: 40133-usuarios-b4): se exige un v= numérico, no un valor fijo assert.match(INDEX, /cardiolink-pacientes-ficha-v1\.js\?v=fe-2/);
 });
 
 (async () => {

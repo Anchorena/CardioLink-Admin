@@ -1,0 +1,625 @@
+--- a/docs/propuestas/pending_review_usuarios_v1.sql
++++ b/docs/propuestas/pending_review_usuarios_v1.sql
+@@ -83,10 +83,13 @@
+   emitida_por uuid NOT NULL,
+   expira_en timestamptz NOT NULL,
+   cambiada_en timestamptz,
++  emision_id uuid NOT NULL DEFAULT gen_random_uuid(),   -- cambia en CADA emisión: la confirmación debe referirse a la emisión que vio el usuario
++  activable_desde timestamptz NOT NULL DEFAULT now(),   -- habilitación diferida opcional (enfriamiento) tras un restablecimiento por sospecha de compromiso
+   CONSTRAINT cardiolink_usuarios_credenciales_v1_pkey PRIMARY KEY (user_id),
+   CONSTRAINT cardiolink_usuarios_credenciales_v1_user_fkey FOREIGN KEY (user_id) REFERENCES public.cardiolink_user_roles (user_id) ON DELETE CASCADE,
+   CONSTRAINT cucr1_cambio CHECK (cambiada_en IS NULL OR NOT debe_cambiar),
+-  CONSTRAINT cucr1_vigencia CHECK (expira_en > emitida_en)
++  CONSTRAINT cucr1_vigencia CHECK (expira_en > emitida_en),
++  CONSTRAINT cucr1_enfriamiento CHECK (activable_desde >= emitida_en)
+ );
+ 
+ CREATE TABLE public.cardiolink_usuarios_altas_v1 (
+@@ -116,9 +119,7 @@
+ ALTER TABLE public.cardiolink_usuarios_credenciales_v1 ENABLE ROW LEVEL SECURITY;
+ ALTER TABLE public.cardiolink_usuarios_altas_v1 ENABLE ROW LEVEL SECURITY;
+ REVOKE ALL ON TABLE public.cardiolink_usuarios_eventos_v1, public.cardiolink_usuarios_credenciales_v1, public.cardiolink_usuarios_altas_v1 FROM PUBLIC, anon, authenticated, service_role;
+-GRANT SELECT, INSERT ON TABLE public.cardiolink_usuarios_eventos_v1 TO service_role;                      -- sin UPDATE/DELETE/TRUNCATE: append-only
+-GRANT SELECT, INSERT, UPDATE ON TABLE public.cardiolink_usuarios_credenciales_v1 TO service_role;
+-GRANT SELECT, INSERT, UPDATE ON TABLE public.cardiolink_usuarios_altas_v1 TO service_role;
++GRANT SELECT ON TABLE public.cardiolink_usuarios_eventos_v1, public.cardiolink_usuarios_credenciales_v1, public.cardiolink_usuarios_altas_v1 TO service_role;   -- sólo lectura: toda escritura pasa por las funciones (dueño); ni siquiera service_role inserta ni actualiza directo
+ COMMENT ON TABLE public.cardiolink_usuarios_eventos_v1 IS 'Gestión de usuarios V1: auditoría append-only (sin contraseñas, hashes ni tokens). actor NULL + origen sql = cambio manual sin identificar.';
+ COMMENT ON TABLE public.cardiolink_usuarios_credenciales_v1 IS 'Gestión de usuarios V1: sólo banderas/fechas de cambio obligatorio de contraseña temporal. NO guarda contraseñas ni derivados.';
+ COMMENT ON TABLE public.cardiolink_usuarios_altas_v1 IS 'Gestión de usuarios V1: reservas de alta/incorporación (idempotencia por solicitud_id; una cuenta de Auth preexistente nunca se adopta sin la operación explícita).';
+@@ -143,10 +144,12 @@
+  SELECT CASE WHEN lower(btrim(coalesce(p_usuario, ''))) ~ '^[a-z0-9][a-z0-9._-]{2,31}$' THEN lower(btrim(p_usuario)) END
+ $f$;
+ 
+-CREATE FUNCTION public.cardiolink_usuarios_estado_calc_v1(p_rol text, p_activo boolean, p_debe_cambiar boolean, p_activar_al_confirmar boolean) RETURNS text LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, public
++-- Cinco estados mutuamente excluyentes: protegida (owner/admin) · activa · pendiente_cambio_password (sin acceso, vigente) · password_temporal_vencida (sin acceso, hay que restablecer) · desactivada (por el administrador; si tiene credencial pendiente se ve en credencial.*)
++CREATE FUNCTION public.cardiolink_usuarios_estado_calc_v1(p_rol text, p_activo boolean, p_debe_cambiar boolean, p_activar_al_confirmar boolean, p_expira_en timestamptz) RETURNS text LANGUAGE sql STABLE SET search_path = pg_catalog, public
+ AS $f$
+  SELECT CASE WHEN p_rol IN ('owner', 'admin') THEN 'protegida'
+              WHEN p_activo IS TRUE THEN 'activa'
++             WHEN coalesce(p_debe_cambiar, false) AND coalesce(p_activar_al_confirmar, false) AND p_expira_en < now() THEN 'password_temporal_vencida'
+              WHEN coalesce(p_debe_cambiar, false) AND coalesce(p_activar_al_confirmar, false) THEN 'pendiente_cambio_password'
+              ELSE 'desactivada' END
+ $f$;
+@@ -239,14 +242,14 @@
+       'email', au.email,
+       'rol', r.base_role,
+       'activo', r.active,
+-      'estado', public.cardiolink_usuarios_estado_calc_v1(r.base_role, r.active, c.debe_cambiar, c.activar_al_confirmar),
++      'estado', public.cardiolink_usuarios_estado_calc_v1(r.base_role, r.active, c.debe_cambiar, c.activar_al_confirmar, c.expira_en),
+       'protegida', r.base_role IN ('owner', 'admin'),
+       'profesional_id', r.professional_id,
+       'profesional_nombre', (SELECT k.nombre FROM public.cardiolink_usuarios_catalogo_v1() k WHERE k.id = r.professional_id LIMIT 1),
+       'revision', r.revision,
+       'creado_en', r.created_at,
+       'actualizado_en', r.updated_at,
+-      'credencial', CASE WHEN c.user_id IS NULL THEN NULL ELSE jsonb_build_object('debe_cambiar', c.debe_cambiar, 'expira_en', c.expira_en, 'vencida', c.debe_cambiar AND c.expira_en < now(), 'cambiada_en', c.cambiada_en) END,
++      'credencial', CASE WHEN c.user_id IS NULL THEN NULL ELSE jsonb_build_object('debe_cambiar', c.debe_cambiar, 'activar_al_confirmar', c.activar_al_confirmar, 'expira_en', c.expira_en, 'vencida', c.debe_cambiar AND c.expira_en < now(), 'activable_desde', c.activable_desde, 'cambiada_en', c.cambiada_en) END,
+       'auth', jsonb_build_object('existe', au.id IS NOT NULL, 'confirmada', au.email_confirmed_at IS NOT NULL, 'ultimo_ingreso', au.last_sign_in_at, 'bloqueada', coalesce(au.banned_until > now(), false)),
+       'asociaciones', CASE r.base_role
+           WHEN 'secretaria' THEN (SELECT count(*) FROM public.cardiolink_secretaria_medicos m JOIN public.cardiolink_user_roles x ON x.user_id = m.medico_user_id AND x.active WHERE m.secretaria_user_id = r.user_id AND m.activo)
+@@ -310,8 +313,8 @@
+   SELECT * INTO r FROM public.cardiolink_user_roles WHERE user_id = v_uid;
+   IF NOT FOUND THEN RETURN jsonb_build_object('estado', 'sin_rol', 'debe_cambiar', false, 'expira_en', NULL, 'vencida', false); END IF;
+   SELECT * INTO c FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = v_uid;
+-  RETURN jsonb_build_object('estado', public.cardiolink_usuarios_estado_calc_v1(r.base_role, r.active, c.debe_cambiar, c.activar_al_confirmar),
+-                            'debe_cambiar', coalesce(c.debe_cambiar, false), 'expira_en', c.expira_en, 'vencida', coalesce(c.debe_cambiar AND c.expira_en < now(), false));
++  RETURN jsonb_build_object('estado', public.cardiolink_usuarios_estado_calc_v1(r.base_role, r.active, c.debe_cambiar, c.activar_al_confirmar, c.expira_en),
++                            'debe_cambiar', coalesce(c.debe_cambiar, false), 'expira_en', c.expira_en, 'vencida', coalesce(c.debe_cambiar AND c.expira_en < now(), false), 'activable_desde', c.activable_desde);
+ END $f$;
+ 
+ -- ===== Funciones de ESCRITURA (SÓLO service_role; revalidan al actor) =====
+@@ -328,6 +331,8 @@
+   IF FOUND THEN
+     IF v_prev.actor <> p_actor OR v_prev.tipo <> 'nueva' OR v_prev.base_role IS DISTINCT FROM p_rol OR lower(v_prev.usuario) IS DISTINCT FROM v_login OR v_prev.professional_id IS DISTINCT FROM v_prof THEN
+       RAISE EXCEPTION 'La solicitud ya existe con otros parámetros' USING ERRCODE = '23505', HINT = 'SOLICITUD_DISTINTA'; END IF;
++    IF v_prev.estado IN ('cancelada', 'vencida') THEN RAISE EXCEPTION 'La solicitud está cerrada (%): usá una solicitud nueva', v_prev.estado USING ERRCODE = '55000', HINT = 'ESTADO'; END IF;
++    IF v_prev.estado = 'reservada' AND v_prev.vence_en < now() THEN RAISE EXCEPTION 'La reserva venció: usá una solicitud nueva' USING ERRCODE = '55000', HINT = 'RESERVA_VENCIDA'; END IF;
+     RETURN jsonb_build_object('ok', true, 'repetida', true, 'estado', v_prev.estado, 'email', v_prev.email, 'vence_en', v_prev.vence_en);
+   END IF;
+   IF p_rol IN ('owner', 'admin') THEN RAISE EXCEPTION 'Las cuentas owner/admin no se crean desde este módulo' USING ERRCODE = '42501', HINT = 'CUENTA_PROTEGIDA'; END IF;
+@@ -368,6 +373,7 @@
+   SELECT * INTO v FROM public.cardiolink_usuarios_altas_v1 WHERE solicitud_id = p_solicitud FOR UPDATE;
+   IF NOT FOUND OR v.tipo <> 'nueva' THEN RAISE EXCEPTION 'No existe una reserva de alta con ese identificador' USING ERRCODE = '22023', HINT = 'NO_ENCONTRADO'; END IF;
+   IF v.actor <> p_actor THEN RAISE EXCEPTION 'La reserva pertenece a otro administrador' USING ERRCODE = '42501', HINT = 'ACTOR_NO_AUTORIZADO'; END IF;
++  PERFORM pg_advisory_xact_lock(hashtextextended('cardiolink_usuarios_v1:' || v.email, 0));   -- mismo bloqueo que reservar/incorporar
+   IF v.estado = 'confirmada' THEN
+     IF v.user_id = p_user_id THEN RETURN jsonb_build_object('ok', true, 'repetida', true, 'user_id', v.user_id, 'estado', 'pendiente_cambio_password'); END IF;
+     RAISE EXCEPTION 'La reserva ya fue confirmada con otra cuenta' USING ERRCODE = '55000', HINT = 'ESTADO';
+@@ -375,9 +381,10 @@
+   IF v.estado <> 'reservada' THEN RAISE EXCEPTION 'La reserva no está vigente (%)', v.estado USING ERRCODE = '55000', HINT = 'ESTADO'; END IF;
+   -- (el estado 'vencida' lo fija la siguiente reserva; acá sólo se rechaza: un UPDATE junto a un RAISE se revertiría)
+   IF v.vence_en < now() THEN RAISE EXCEPTION 'La reserva venció: reservá de nuevo' USING ERRCODE = '55000', HINT = 'RESERVA_VENCIDA'; END IF;
+-  SELECT id, email, created_at, last_sign_in_at, deleted_at INTO au FROM auth.users WHERE id = p_user_id;
++  SELECT id, email, created_at, last_sign_in_at, deleted_at, raw_app_meta_data INTO au FROM auth.users WHERE id = p_user_id;
+   IF NOT FOUND OR au.deleted_at IS NOT NULL THEN RAISE EXCEPTION 'La cuenta de Auth no existe' USING ERRCODE = '22023', HINT = 'CUENTA_AUTH_INVALIDA'; END IF;
+   IF lower(au.email) IS DISTINCT FROM lower(v.email) THEN RAISE EXCEPTION 'El correo de la cuenta no coincide con la reserva' USING ERRCODE = '22023', HINT = 'CUENTA_AUTH_INVALIDA'; END IF;
++  IF au.raw_app_meta_data ->> 'cardiolink_solicitud' IS DISTINCT FROM p_solicitud::text THEN RAISE EXCEPTION 'La cuenta de Auth no fue creada por esta solicitud' USING ERRCODE = '22023', HINT = 'CUENTA_NO_VINCULADA'; END IF;
+   IF au.created_at < v.creada_en THEN RAISE EXCEPTION 'La cuenta de Auth es anterior a la reserva: una cuenta preexistente sólo puede incorporarse con la operación explícita' USING ERRCODE = '22023', HINT = 'CUENTA_PREEXISTENTE'; END IF;
+   IF au.last_sign_in_at IS NOT NULL THEN RAISE EXCEPTION 'La cuenta ya inició sesión: no es una cuenta nueva' USING ERRCODE = '22023', HINT = 'CUENTA_PREEXISTENTE'; END IF;
+   IF EXISTS (SELECT 1 FROM public.cardiolink_user_roles WHERE user_id = p_user_id) THEN RAISE EXCEPTION 'La cuenta ya tiene rol' USING ERRCODE = '23505', HINT = 'USUARIO_EXISTE'; END IF;
+@@ -390,7 +397,7 @@
+   PERFORM public.cardiolink_usuarios_evento_v1(p_user_id, 'alta_confirmada', p_actor, 'servicio', NULL, jsonb_build_object('usuario', v.usuario, 'rol', v.base_role), NULL, p_solicitud);
+   PERFORM public.cardiolink_usuarios_evento_v1(p_user_id, 'credencial_emitida', p_actor, 'servicio', NULL, jsonb_build_object('expira_en', v_exp), 'contraseña temporal inicial', p_solicitud);
+   PERFORM public.cardiolink_usuarios_ctx_v1(NULL, NULL, NULL, NULL);
+-  RETURN jsonb_build_object('ok', true, 'repetida', false, 'user_id', p_user_id, 'estado', 'pendiente_cambio_password', 'expira_en', v_exp);
++  RETURN jsonb_build_object('ok', true, 'repetida', false, 'user_id', p_user_id, 'estado', 'pendiente_cambio_password', 'expira_en', v_exp, 'emision_id', (SELECT emision_id FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = p_user_id));
+ END $f$;
+ 
+ -- Cancelación: la Edge Function la usa si no pudo crear la cuenta de Auth (libera el usuario y el profesional).
+@@ -454,7 +461,7 @@
+   PERFORM public.cardiolink_usuarios_evento_v1(p_user_id, 'cuenta_incorporada', p_actor, 'servicio', NULL, jsonb_build_object('usuario', v_login, 'rol', p_rol, 'profesional_id', v_prof, 'forzar_cambio', p_forzar_cambio), NULL, p_solicitud);
+   IF p_forzar_cambio THEN PERFORM public.cardiolink_usuarios_evento_v1(p_user_id, 'credencial_emitida', p_actor, 'servicio', NULL, jsonb_build_object('expira_en', v_exp), 'incorporación con cambio obligatorio', p_solicitud); END IF;
+   PERFORM public.cardiolink_usuarios_ctx_v1(NULL, NULL, NULL, NULL);
+-  RETURN jsonb_build_object('ok', true, 'repetida', false, 'user_id', p_user_id, 'estado', public.cardiolink_usuarios_estado_calc_v1(p_rol, v_activo, p_forzar_cambio, true), 'expira_en', CASE WHEN p_forzar_cambio THEN v_exp END);
++  RETURN jsonb_build_object('ok', true, 'repetida', false, 'user_id', p_user_id, 'estado', public.cardiolink_usuarios_estado_calc_v1(p_rol, v_activo, p_forzar_cambio, true, v_exp), 'expira_en', CASE WHEN p_forzar_cambio THEN v_exp END, 'emision_id', CASE WHEN p_forzar_cambio THEN (SELECT emision_id FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = p_user_id) END);
+ END $f$;
+ 
+ -- Activar / desactivar. Idempotente por ESTADO OBJETIVO; control de concurrencia por revisión. Las asociaciones NO se tocan (activas e inactivas se conservan).
+@@ -471,11 +478,11 @@
+   SELECT * INTO c FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = p_user_id FOR UPDATE; v_tiene_c := FOUND;
+   IF p_activo THEN
+     IF v_tiene_c AND c.debe_cambiar THEN
+-      IF c.activar_al_confirmar THEN RETURN jsonb_build_object('ok', true, 'cambio', false, 'estado', 'pendiente_cambio_password', 'revision', r.revision); END IF;
++      IF c.activar_al_confirmar THEN RETURN jsonb_build_object('ok', true, 'cambio', false, 'estado', public.cardiolink_usuarios_estado_calc_v1(r.base_role, false, true, true, c.expira_en), 'revision', r.revision); END IF;
+       IF p_revision_esperada IS NULL OR r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '40001', HINT = 'REVISION'; END IF;
+       UPDATE public.cardiolink_usuarios_credenciales_v1 SET activar_al_confirmar = true WHERE user_id = p_user_id;   -- sigue inactiva hasta que cambie la contraseña
+       PERFORM public.cardiolink_usuarios_evento_v1(p_user_id, 'activar', p_actor, 'servicio', jsonb_build_object('estado', 'desactivada'), jsonb_build_object('estado', 'pendiente_cambio_password'), p_motivo, NULL);
+-      RETURN jsonb_build_object('ok', true, 'cambio', true, 'estado', 'pendiente_cambio_password', 'revision', r.revision);
++      RETURN jsonb_build_object('ok', true, 'cambio', true, 'estado', public.cardiolink_usuarios_estado_calc_v1(r.base_role, false, true, true, c.expira_en), 'revision', r.revision);
+     END IF;
+     IF r.active THEN RETURN jsonb_build_object('ok', true, 'cambio', false, 'estado', 'activa', 'revision', r.revision); END IF;
+     IF p_revision_esperada IS NULL OR r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '40001', HINT = 'REVISION'; END IF;
+@@ -496,19 +503,21 @@
+   PERFORM public.cardiolink_usuarios_ctx_v1(NULL, NULL, NULL, NULL);
+   SELECT * INTO r FROM public.cardiolink_user_roles WHERE user_id = p_user_id;
+   SELECT * INTO c FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = p_user_id; v_tiene_c := FOUND;
+-  v_estado := public.cardiolink_usuarios_estado_calc_v1(r.base_role, r.active, CASE WHEN v_tiene_c THEN c.debe_cambiar END, CASE WHEN v_tiene_c THEN c.activar_al_confirmar END);
++  v_estado := public.cardiolink_usuarios_estado_calc_v1(r.base_role, r.active, CASE WHEN v_tiene_c THEN c.debe_cambiar END, CASE WHEN v_tiene_c THEN c.activar_al_confirmar END, CASE WHEN v_tiene_c THEN c.expira_en END);
+   RETURN jsonb_build_object('ok', true, 'cambio', v_cambio, 'estado', v_estado, 'revision', r.revision);
+ END $f$;
+ 
+ -- Restablecimiento administrativo: la cuenta queda SIN acceso (active=false) hasta que su titular cambie la nueva contraseña temporal. Orden en la Edge Function: SQL primero, Auth después.
+-CREATE FUNCTION public.cardiolink_usuario_credencial_emitir_v1(p_actor uuid, p_user_id uuid, p_revision_esperada integer, p_motivo text DEFAULT NULL, p_vence_horas integer DEFAULT 72) RETURNS jsonb
++CREATE FUNCTION public.cardiolink_usuario_credencial_emitir_v1(p_actor uuid, p_user_id uuid, p_revision_esperada integer, p_motivo text DEFAULT NULL, p_vence_horas integer DEFAULT 72, p_enfriamiento_seg integer DEFAULT 0, p_jwt_exp_seg integer DEFAULT NULL) RETURNS jsonb
+  LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public
+ AS $f$
+-DECLARE r public.cardiolink_user_roles%ROWTYPE; c public.cardiolink_usuarios_credenciales_v1%ROWTYPE; v_tiene_c boolean; v_activar boolean; v_exp timestamptz;
++DECLARE r public.cardiolink_user_roles%ROWTYPE; c public.cardiolink_usuarios_credenciales_v1%ROWTYPE; v_tiene_c boolean; v_activar boolean; v_exp timestamptz; v_act timestamptz; v_ult timestamptz;
+ BEGIN
+   IF NOT public.cardiolink_usuarios_actor_ok_v1(p_actor) THEN RAISE EXCEPTION 'Sin permiso para gestionar usuarios' USING ERRCODE = '42501', HINT = 'ACTOR_NO_AUTORIZADO'; END IF;
+   IF p_user_id IS NULL THEN RAISE EXCEPTION 'Faltan parámetros' USING ERRCODE = '22023', HINT = 'PARAMETRO'; END IF;
++  IF p_jwt_exp_seg IS NOT NULL AND p_jwt_exp_seg NOT BETWEEN 300 AND 172800 THEN RAISE EXCEPTION 'Vigencia del JWT fuera de rango (300-172800 segundos)' USING ERRCODE = '22023', HINT = 'PARAMETRO'; END IF;
+   IF coalesce(p_vence_horas, 72) NOT BETWEEN 1 AND 168 THEN RAISE EXCEPTION 'Vigencia de la contraseña temporal fuera de rango (1-168 horas)' USING ERRCODE = '22023', HINT = 'PARAMETRO'; END IF;
++  IF coalesce(p_enfriamiento_seg, 0) NOT BETWEEN 0 AND 172800 THEN RAISE EXCEPTION 'Enfriamiento fuera de rango (0-172800 segundos)' USING ERRCODE = '22023', HINT = 'PARAMETRO'; END IF;
+   SELECT * INTO r FROM public.cardiolink_user_roles WHERE user_id = p_user_id FOR UPDATE;
+   IF NOT FOUND THEN RAISE EXCEPTION 'La cuenta no tiene rol' USING ERRCODE = '22023', HINT = 'NO_ENCONTRADO'; END IF;
+   IF r.base_role IN ('owner', 'admin') OR p_user_id = p_actor THEN RAISE EXCEPTION 'Cuenta protegida: no se restablece desde este módulo' USING ERRCODE = '42501', HINT = 'CUENTA_PROTEGIDA'; END IF;
+@@ -516,37 +525,55 @@
+   SELECT * INTO c FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = p_user_id FOR UPDATE; v_tiene_c := FOUND;
+   v_activar := r.active OR (v_tiene_c AND c.debe_cambiar AND c.activar_al_confirmar);   -- una cuenta desactivada por el administrador NO se reactiva sola al cambiar la contraseña
+   v_exp := now() + make_interval(hours => coalesce(p_vence_horas, 72));
++  -- Habilitación diferida: (a) enfriamiento fijo opcional; (b) ventana residual CALCULADA: si se informa la vigencia del JWT, la cuenta no se habilita hasta que ningún token emitido a las sesiones que existían al restablecer pueda seguir vigente (última actividad de la sesión + vigencia). Sin sesiones o con actividad antigua, la espera es 0.
++  v_act := now() + make_interval(secs => coalesce(p_enfriamiento_seg, 0));
++  IF p_jwt_exp_seg IS NOT NULL THEN
++    SELECT max(greatest(s.created_at, s.updated_at, s.refreshed_at AT TIME ZONE 'UTC')) INTO v_ult FROM auth.sessions s WHERE s.user_id = p_user_id AND (s.not_after IS NULL OR s.not_after > now());
++    IF v_ult IS NOT NULL THEN v_act := greatest(v_act, v_ult + make_interval(secs => p_jwt_exp_seg)); END IF;
++  END IF;
++  v_act := greatest(v_act, now());
+   PERFORM public.cardiolink_usuarios_ctx_v1(p_actor, 'servicio', NULL, coalesce(nullif(btrim(p_motivo), ''), 'restablecimiento de contraseña'));
+   IF r.active THEN UPDATE public.cardiolink_user_roles SET active = false, updated_by = p_actor WHERE user_id = p_user_id; END IF;
+-  IF v_tiene_c THEN UPDATE public.cardiolink_usuarios_credenciales_v1 SET debe_cambiar = true, activar_al_confirmar = v_activar, emitida_en = now(), emitida_por = p_actor, expira_en = v_exp, cambiada_en = NULL WHERE user_id = p_user_id;
+-  ELSE INSERT INTO public.cardiolink_usuarios_credenciales_v1 (user_id, debe_cambiar, activar_al_confirmar, emitida_por, expira_en) VALUES (p_user_id, true, v_activar, p_actor, v_exp); END IF;
+-  PERFORM public.cardiolink_usuarios_evento_v1(p_user_id, 'credencial_emitida', p_actor, 'servicio', NULL, jsonb_build_object('expira_en', v_exp, 'activar_al_confirmar', v_activar), p_motivo, NULL);
++  IF v_tiene_c THEN UPDATE public.cardiolink_usuarios_credenciales_v1 SET debe_cambiar = true, activar_al_confirmar = v_activar, emitida_en = now(), emitida_por = p_actor, expira_en = v_exp, cambiada_en = NULL,
++                      emision_id = gen_random_uuid(), activable_desde = v_act WHERE user_id = p_user_id;
++  ELSE INSERT INTO public.cardiolink_usuarios_credenciales_v1 (user_id, debe_cambiar, activar_al_confirmar, emitida_por, expira_en, activable_desde) VALUES (p_user_id, true, v_activar, p_actor, v_exp, v_act); END IF;
++  PERFORM public.cardiolink_usuarios_evento_v1(p_user_id, 'credencial_emitida', p_actor, 'servicio', NULL, jsonb_build_object('expira_en', v_exp, 'activar_al_confirmar', v_activar, 'enfriamiento_seg', coalesce(p_enfriamiento_seg, 0), 'espera_hasta', v_act), p_motivo, NULL);
+   PERFORM public.cardiolink_usuarios_ctx_v1(NULL, NULL, NULL, NULL);
+   SELECT revision INTO r.revision FROM public.cardiolink_user_roles WHERE user_id = p_user_id;
+-  RETURN jsonb_build_object('ok', true, 'estado', public.cardiolink_usuarios_estado_calc_v1(r.base_role, false, true, v_activar), 'expira_en', v_exp, 'revision', r.revision);
++  RETURN jsonb_build_object('ok', true, 'estado', public.cardiolink_usuarios_estado_calc_v1(r.base_role, false, true, v_activar, v_exp), 'expira_en', v_exp, 'activable_desde', v_act, 'emision_id', (SELECT emision_id FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = p_user_id), 'revision', r.revision);
+ END $f$;
+ 
+ -- Confirmación del cambio de contraseña. La llama SÓLO la Edge Function, DESPUÉS de haber cambiado ella misma la contraseña en Auth para el usuario del JWT verificado.
+ -- Idempotente. Si la bandera venció, hay que restablecer. Activa la cuenta únicamente si correspondía (no si el administrador la desactivó mientras tanto).
+-CREATE FUNCTION public.cardiolink_usuario_credencial_confirmar_v1(p_user_id uuid) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public
++CREATE FUNCTION public.cardiolink_usuario_credencial_confirmar_v1(p_user_id uuid, p_emision uuid, p_session_id uuid) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public
+ AS $f$
+-DECLARE r public.cardiolink_user_roles%ROWTYPE; c public.cardiolink_usuarios_credenciales_v1%ROWTYPE; v_activada boolean := false;
++DECLARE r public.cardiolink_user_roles%ROWTYPE; c public.cardiolink_usuarios_credenciales_v1%ROWTYPE; v_activada boolean := false; v_sc timestamptz;
+ BEGIN
+   IF p_user_id IS NULL THEN RAISE EXCEPTION 'Faltan parámetros' USING ERRCODE = '22023', HINT = 'PARAMETRO'; END IF;
+   SELECT * INTO r FROM public.cardiolink_user_roles WHERE user_id = p_user_id FOR UPDATE;
+   IF NOT FOUND OR r.base_role IN ('owner', 'admin') THEN RAISE EXCEPTION 'La cuenta no está gestionada por este módulo' USING ERRCODE = '42501', HINT = 'CUENTA_PROTEGIDA'; END IF;
+   SELECT * INTO c FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = p_user_id FOR UPDATE;
+   IF NOT FOUND OR NOT c.debe_cambiar THEN
+-    RETURN jsonb_build_object('ok', true, 'cambio', false, 'estado', public.cardiolink_usuarios_estado_calc_v1(r.base_role, r.active, CASE WHEN FOUND THEN c.debe_cambiar END, CASE WHEN FOUND THEN c.activar_al_confirmar END));
++    RETURN jsonb_build_object('ok', true, 'cambio', false, 'estado', public.cardiolink_usuarios_estado_calc_v1(r.base_role, r.active, CASE WHEN FOUND THEN c.debe_cambiar END, CASE WHEN FOUND THEN c.activar_al_confirmar END, CASE WHEN FOUND THEN c.expira_en END));
+   END IF;
++  IF p_emision IS NULL OR p_session_id IS NULL THEN RAISE EXCEPTION 'Faltan la emisión y la sesión que confirman el cambio' USING ERRCODE = '22023', HINT = 'PARAMETRO'; END IF;
++  -- (1) la confirmación debe referirse a la emisión que el usuario vio: si el administrador restableció de nuevo mientras tanto, la contraseña actual en Auth NO es la que cambió el usuario
++  IF p_emision <> c.emision_id THEN RAISE EXCEPTION 'La contraseña temporal fue restablecida mientras tanto: ingresá con la nueva' USING ERRCODE = '40001', HINT = 'CREDENCIAL_CAMBIO'; END IF;
+   IF c.expira_en < now() THEN RAISE EXCEPTION 'La contraseña temporal venció: el administrador debe restablecerla' USING ERRCODE = '55000', HINT = 'CREDENCIAL_VENCIDA'; END IF;
++  IF now() < c.activable_desde THEN RAISE EXCEPTION 'La cuenta se habilitará recién el %', c.activable_desde USING ERRCODE = '55000', HINT = 'ENFRIAMIENTO'; END IF;
++  -- (2) la sesión que confirma debe haberse creado DESPUÉS del restablecimiento (un JWT/sesión anterior no puede confirmar) y (3) no debe quedar ninguna otra sesión viva de la cuenta (la Edge Function las revoca con la API soportada antes de confirmar)
++  SELECT s.created_at INTO v_sc FROM auth.sessions s WHERE s.id = p_session_id AND s.user_id = p_user_id AND (s.not_after IS NULL OR s.not_after > now());
++  IF NOT FOUND OR v_sc IS NULL THEN RAISE EXCEPTION 'La sesión que confirma no existe o venció' USING ERRCODE = '55000', HINT = 'SESION_INVALIDA'; END IF;
++  IF v_sc < c.emitida_en THEN RAISE EXCEPTION 'La sesión es anterior al restablecimiento: ingresá de nuevo con la contraseña temporal' USING ERRCODE = '55000', HINT = 'SESION_ANTERIOR'; END IF;
++  IF EXISTS (SELECT 1 FROM auth.sessions o WHERE o.user_id = p_user_id AND o.id <> p_session_id AND (o.not_after IS NULL OR o.not_after > now())) THEN
++    RAISE EXCEPTION 'Quedan sesiones anteriores vivas: hay que revocarlas antes de habilitar la cuenta' USING ERRCODE = '55000', HINT = 'SESIONES_ANTERIORES'; END IF;
+   PERFORM public.cardiolink_usuarios_ctx_v1(p_user_id, 'usuario', NULL, 'cambio de contraseña temporal');
+   UPDATE public.cardiolink_usuarios_credenciales_v1 SET debe_cambiar = false, cambiada_en = now() WHERE user_id = p_user_id;
+   IF c.activar_al_confirmar AND NOT r.active THEN UPDATE public.cardiolink_user_roles SET active = true, updated_by = p_user_id WHERE user_id = p_user_id; v_activada := true; END IF;
+   PERFORM public.cardiolink_usuarios_evento_v1(p_user_id, 'credencial_confirmada', p_user_id, 'usuario', NULL, jsonb_build_object('activada', v_activada), NULL, NULL);
+   PERFORM public.cardiolink_usuarios_ctx_v1(NULL, NULL, NULL, NULL);
+   SELECT * INTO r FROM public.cardiolink_user_roles WHERE user_id = p_user_id;
+-  RETURN jsonb_build_object('ok', true, 'cambio', true, 'estado', public.cardiolink_usuarios_estado_calc_v1(r.base_role, r.active, false, c.activar_al_confirmar), 'revision', r.revision);
++  RETURN jsonb_build_object('ok', true, 'cambio', true, 'estado', public.cardiolink_usuarios_estado_calc_v1(r.base_role, r.active, false, c.activar_al_confirmar, c.expira_en), 'revision', r.revision);
+ END $f$;
+ 
+ -- Registro de los pasos que ocurren en Auth (fuera de SQL): sin secretos, claves de detalle acotadas.
+@@ -571,12 +598,15 @@
+ 
+ -- ===== Privilegios de funciones: REVOKE explícito a todos y GRANT explícito a cada clase =====
+ DO $$
+-DECLARE f text;
++DECLARE f record;
+ BEGIN
+-  FOR f IN SELECT format('public.%I(%s)', p.proname, pg_get_function_identity_arguments(p.oid)) FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace
++  FOR f IN SELECT format('public.%I(%s)', p.proname, pg_get_function_identity_arguments(p.oid)) AS sig, p.proname FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace
+             AND (p.proname LIKE 'cardiolink\_usuario\_%' ESCAPE '\' OR p.proname LIKE 'cardiolink\_usuarios\_%' ESCAPE '\' OR p.proname = 'cardiolink_mi_credencial_v1') LOOP
+-    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, anon, authenticated, service_role', f);
+-    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', f);   -- internas y de escritura: sólo servidor
++    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, anon, authenticated, service_role', f.sig);
++    IF f.proname IN ('cardiolink_usuario_alta_reservar_v1', 'cardiolink_usuario_alta_confirmar_v1', 'cardiolink_usuario_alta_cancelar_v1', 'cardiolink_usuario_incorporar_v1', 'cardiolink_usuario_estado_v1',
++                     'cardiolink_usuario_credencial_emitir_v1', 'cardiolink_usuario_credencial_confirmar_v1', 'cardiolink_usuario_evento_auth_v1') THEN
++      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', f.sig);   -- sólo las 8 de escritura (la Edge Function); los helpers los usan las funciones como dueño
++    END IF;
+   END LOOP;
+ END $$;
+ GRANT EXECUTE ON FUNCTION public.cardiolink_usuarios_listar_v1() TO authenticated;
+@@ -592,15 +622,17 @@
+   IF (SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'cardiolink\_usuarios\_%' ESCAPE '\' AND rowsecurity) <> 3 THEN RAISE EXCEPTION 'Postcondición: las 3 tablas deben tener RLS'; END IF;
+   IF has_table_privilege('anon', 'public.cardiolink_usuarios_eventos_v1', 'SELECT') OR has_table_privilege('authenticated', 'public.cardiolink_usuarios_eventos_v1', 'SELECT')
+      OR has_table_privilege('authenticated', 'public.cardiolink_usuarios_credenciales_v1', 'SELECT') OR has_table_privilege('authenticated', 'public.cardiolink_usuarios_altas_v1', 'SELECT')
+-     OR has_table_privilege('service_role', 'public.cardiolink_usuarios_eventos_v1', 'UPDATE') OR has_table_privilege('service_role', 'public.cardiolink_usuarios_eventos_v1', 'DELETE')
+-     OR has_table_privilege('service_role', 'public.cardiolink_usuarios_eventos_v1', 'TRUNCATE') THEN RAISE EXCEPTION 'Postcondición: privilegios de tablas (anon/authenticated nada; eventos append-only también para service_role)'; END IF;
++     OR EXISTS (SELECT 1 FROM pg_tables t, unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) pr WHERE t.schemaname = 'public' AND t.tablename LIKE 'cardiolink\_usuarios\_%' ESCAPE '\' AND has_table_privilege('service_role', ('public.' || t.tablename)::regclass, pr)) THEN
++    RAISE EXCEPTION 'Postcondición: privilegios de tablas (anon/authenticated nada; service_role sólo SELECT: toda escritura pasa por las funciones)'; END IF;
+   SELECT count(*) INTO v_n FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND (p.proname LIKE 'cardiolink\_usuario\_%' ESCAPE '\' OR p.proname LIKE 'cardiolink\_usuarios\_%' ESCAPE '\' OR p.proname = 'cardiolink_mi_credencial_v1') AND p.prorettype <> 'trigger'::regtype;
+   IF v_n <> 21 THEN RAISE EXCEPTION 'Postcondición: se esperaban 21 funciones no-trigger (8 internas, 5 de lectura, 8 de escritura; hay %)', v_n; END IF;
+   FOR f IN SELECT p.oid, p.proname, p.prosecdef, p.proconfig FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace
+             AND (p.proname LIKE 'cardiolink\_usuario\_%' ESCAPE '\' OR p.proname LIKE 'cardiolink\_usuarios\_%' ESCAPE '\' OR p.proname = 'cardiolink_mi_credencial_v1') LOOP
+     IF coalesce(f.proconfig::text, '') NOT LIKE '%search_path=pg_catalog, public%' THEN RAISE EXCEPTION 'Postcondición: % sin search_path fijo', f.proname; END IF;
+     IF has_function_privilege('anon', f.oid, 'EXECUTE') OR has_function_privilege('public', f.oid, 'EXECUTE') THEN RAISE EXCEPTION 'Postcondición: % ejecutable por anon/PUBLIC', f.proname; END IF;
+-    IF NOT has_function_privilege('service_role', f.oid, 'EXECUTE') THEN RAISE EXCEPTION 'Postcondición: % no ejecutable por service_role', f.proname; END IF;
++    IF has_function_privilege('service_role', f.oid, 'EXECUTE') <> (f.proname IN ('cardiolink_usuario_alta_reservar_v1', 'cardiolink_usuario_alta_confirmar_v1', 'cardiolink_usuario_alta_cancelar_v1', 'cardiolink_usuario_incorporar_v1', 'cardiolink_usuario_estado_v1',
++                                                                                    'cardiolink_usuario_credencial_emitir_v1', 'cardiolink_usuario_credencial_confirmar_v1', 'cardiolink_usuario_evento_auth_v1')) THEN
++      RAISE EXCEPTION 'Postcondición: privilegio de service_role inesperado en %', f.proname; END IF;
+     IF has_function_privilege('authenticated', f.oid, 'EXECUTE') AND f.proname NOT IN ('cardiolink_usuarios_listar_v1', 'cardiolink_usuarios_cuentas_sin_rol_v1', 'cardiolink_usuarios_profesionales_disponibles_v1', 'cardiolink_usuarios_historial_v1', 'cardiolink_mi_credencial_v1') THEN
+       RAISE EXCEPTION 'Postcondición: % no debe ser ejecutable por authenticated', f.proname; END IF;
+     IF f.proname NOT IN ('cardiolink_usuarios_login_v1', 'cardiolink_usuarios_estado_calc_v1', 'cardiolink_usuarios_ctx_v1') AND NOT f.prosecdef THEN RAISE EXCEPTION 'Postcondición: % debe ser SECURITY DEFINER', f.proname; END IF;
+--- a/docs/propuestas/pending_review_usuarios_v1_checks.sql
++++ b/docs/propuestas/pending_review_usuarios_v1_checks.sql
+@@ -16,13 +16,12 @@
+   'funciones', (SELECT count(*) FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND (proname LIKE 'cardiolink\_usuario\_%' ESCAPE '\' OR proname LIKE 'cardiolink\_usuarios\_%' ESCAPE '\' OR proname = 'cardiolink_mi_credencial_v1')),
+   'grants_ok', CASE WHEN (SELECT count(*) FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND (proname LIKE 'cardiolink\_usuario\_%' ESCAPE '\' OR proname LIKE 'cardiolink\_usuarios\_%' ESCAPE '\' OR proname = 'cardiolink_mi_credencial_v1')) = 0 THEN NULL
+       ELSE NOT EXISTS (SELECT 1 FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND (p.proname LIKE 'cardiolink\_usuario\_%' ESCAPE '\' OR p.proname LIKE 'cardiolink\_usuarios\_%' ESCAPE '\' OR p.proname = 'cardiolink_mi_credencial_v1')
+-                          AND (has_function_privilege('anon', p.oid, 'EXECUTE') OR has_function_privilege('public', p.oid, 'EXECUTE') OR NOT has_function_privilege('service_role', p.oid, 'EXECUTE')
++                          AND (has_function_privilege('anon', p.oid, 'EXECUTE') OR has_function_privilege('public', p.oid, 'EXECUTE') OR has_function_privilege('service_role', p.oid, 'EXECUTE') <> (p.proname IN ('cardiolink_usuario_alta_reservar_v1', 'cardiolink_usuario_alta_confirmar_v1', 'cardiolink_usuario_alta_cancelar_v1', 'cardiolink_usuario_incorporar_v1', 'cardiolink_usuario_estado_v1', 'cardiolink_usuario_credencial_emitir_v1', 'cardiolink_usuario_credencial_confirmar_v1', 'cardiolink_usuario_evento_auth_v1'))
+                                OR (has_function_privilege('authenticated', p.oid, 'EXECUTE') <> (p.proname IN ('cardiolink_usuarios_listar_v1', 'cardiolink_usuarios_cuentas_sin_rol_v1', 'cardiolink_usuarios_profesionales_disponibles_v1', 'cardiolink_usuarios_historial_v1', 'cardiolink_mi_credencial_v1')))))
+            AND NOT EXISTS (SELECT 1 FROM pg_tables t WHERE t.schemaname = 'public' AND t.tablename LIKE 'cardiolink\_usuarios\_%' ESCAPE '\'
+                           AND (has_table_privilege('anon', ('public.' || t.tablename)::regclass, 'SELECT') OR has_table_privilege('authenticated', ('public.' || t.tablename)::regclass, 'SELECT')))
+-           AND NOT EXISTS (SELECT 1 FROM pg_tables t WHERE t.schemaname = 'public' AND t.tablename = 'cardiolink_usuarios_eventos_v1'
+-                          AND (has_table_privilege('service_role', 'public.cardiolink_usuarios_eventos_v1', 'UPDATE') OR has_table_privilege('service_role', 'public.cardiolink_usuarios_eventos_v1', 'DELETE')
+-                               OR has_table_privilege('service_role', 'public.cardiolink_usuarios_eventos_v1', 'TRUNCATE'))) END,
++           AND NOT EXISTS (SELECT 1 FROM pg_tables t, unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) pr WHERE t.schemaname = 'public' AND t.tablename LIKE 'cardiolink\_usuarios\_%' ESCAPE '\'
++                          AND has_table_privilege('service_role', ('public.' || t.tablename)::regclass, pr)) END,   -- service_role sólo LEE las tablas
+   'search_path_fijo_en_todas', CASE WHEN (SELECT count(*) FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND (proname LIKE 'cardiolink\_usuario\_%' ESCAPE '\' OR proname LIKE 'cardiolink\_usuarios\_%' ESCAPE '\' OR proname = 'cardiolink_mi_credencial_v1')) = 0 THEN NULL
+       ELSE NOT EXISTS (SELECT 1 FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND (p.proname LIKE 'cardiolink\_usuario\_%' ESCAPE '\' OR p.proname LIKE 'cardiolink\_usuarios\_%' ESCAPE '\' OR p.proname = 'cardiolink_mi_credencial_v1')
+                           AND coalesce(p.proconfig::text, '') NOT LIKE '%search_path=pg_catalog, public%') END,
+--- a/docs/propuestas/pending_review_usuarios_v1_ensayo_pruebas.sql
++++ b/docs/propuestas/pending_review_usuarios_v1_ensayo_pruebas.sql
+@@ -27,9 +27,16 @@
+ CREATE FUNCTION pg_temp.svc(p_expr text) RETURNS jsonb LANGUAGE sql AS $f$ SELECT pg_temp.run('service_role', NULL, p_expr) $f$;
+ CREATE FUNCTION pg_temp.ok(p jsonb) RETURNS boolean LANGUAGE sql AS $f$ SELECT (p ->> 'ok') = 'true' $f$;
+ CREATE FUNCTION pg_temp.es_err(p jsonb, p_estado text, p_hint text DEFAULT NULL) RETURNS boolean LANGUAGE sql AS $f$ SELECT (p ->> 'ok') = 'false' AND p ->> 'estado' = p_estado AND (p_hint IS NULL OR p ->> 'hint' = p_hint) $f$;
+-CREATE FUNCTION pg_temp.au(p_clave text, p_email text DEFAULT NULL, p_creada timestamptz DEFAULT now(), p_ultimo timestamptz DEFAULT NULL) RETURNS uuid LANGUAGE plpgsql AS $f$
++CREATE FUNCTION pg_temp.au(p_clave text, p_email text DEFAULT NULL, p_creada timestamptz DEFAULT now(), p_ultimo timestamptz DEFAULT NULL, p_solicitud uuid DEFAULT NULL) RETURNS uuid LANGUAGE plpgsql AS $f$
+ DECLARE v uuid := gen_random_uuid(); e text := coalesce(p_email, 'qa1u_' || p_clave || '@cardiolink.local');
+-BEGIN INSERT INTO auth.users (id, email, created_at, last_sign_in_at) VALUES (v, e, p_creada, p_ultimo); INSERT INTO t_u VALUES (p_clave, v, e); RETURN v; END $f$;
++BEGIN INSERT INTO auth.users (id, email, created_at, last_sign_in_at, raw_app_meta_data) VALUES (v, e, p_creada, p_ultimo, CASE WHEN p_solicitud IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('cardiolink_solicitud', p_solicitud) END);   -- p_solicitud = lo que la Edge Function escribe en app_metadata al crear la cuenta
++      INSERT INTO t_u VALUES (p_clave, v, e); RETURN v; END $f$;
++-- Sesiones de Auth sintéticas (sólo dentro de esta transacción de pruebas, sobre cuentas sintéticas)
++CREATE FUNCTION pg_temp.sesion(p_uid uuid, p_creada timestamptz DEFAULT now()) RETURNS uuid LANGUAGE plpgsql AS $f$ DECLARE v uuid := gen_random_uuid(); BEGIN INSERT INTO auth.sessions (id, user_id, created_at) VALUES (v, p_uid, p_creada); RETURN v; END $f$;
++CREATE FUNCTION pg_temp.emision(p_uid uuid) RETURNS uuid LANGUAGE sql AS $f$ SELECT emision_id FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = p_uid $f$;
++-- Lo que hace la Edge Function al cambiar la contraseña: revoca las demás sesiones, queda la sesión nueva (creada después del restablecimiento) y confirma con la emisión vigente
++CREATE FUNCTION pg_temp.cambiar(p_uid uuid) RETURNS jsonb LANGUAGE plpgsql AS $f$ DECLARE s uuid; BEGIN DELETE FROM auth.sessions WHERE user_id = p_uid; s := pg_temp.sesion(p_uid);
++  RETURN pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', p_uid, pg_temp.emision(p_uid), s)); END $f$;
+ CREATE FUNCTION pg_temp.rol(p_clave text, p_rol text, p_activo boolean, p_prof text DEFAULT NULL) RETURNS void LANGUAGE plpgsql AS $f$
+ BEGIN INSERT INTO public.cardiolink_user_roles (user_id, cardiolink_user_key, base_role, active, professional_id) SELECT uid, lower(email), p_rol, p_activo, p_prof FROM t_u WHERE clave = p_clave; END $f$;
+ CREATE FUNCTION pg_temp.rev(p_clave text) RETURNS int LANGUAGE sql AS $f$ SELECT revision FROM public.cardiolink_user_roles WHERE user_id = pg_temp.uid(p_clave) $f$;
+@@ -64,14 +71,14 @@
+ 
+ -- ===== A · privilegios y autorización =====
+ DO $t$
+-DECLARE f record; r jsonb; adm uuid := pg_temp.uid('adm'); tabla text;
++DECLARE f record; r jsonb; adm uuid := pg_temp.uid('adm'); tabla text; ex text;
+ BEGIN
+   FOR f IN SELECT p.oid, p.proname FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace
+            AND (p.proname LIKE 'cardiolink\_usuario\_%' ESCAPE '\' OR p.proname LIKE 'cardiolink\_usuarios\_%' ESCAPE '\' OR p.proname = 'cardiolink_mi_credencial_v1') LOOP
+     PERFORM pg_temp.exige(NOT has_function_privilege('anon', f.oid, 'EXECUTE') AND NOT has_function_privilege('public', f.oid, 'EXECUTE'), 'A1 anon/PUBLIC puede ejecutar ' || f.proname);
+     PERFORM pg_temp.exige(has_function_privilege('authenticated', f.oid, 'EXECUTE') = (f.proname IN ('cardiolink_usuarios_listar_v1', 'cardiolink_usuarios_cuentas_sin_rol_v1', 'cardiolink_usuarios_profesionales_disponibles_v1', 'cardiolink_usuarios_historial_v1', 'cardiolink_mi_credencial_v1')),
+                           'A1 privilegio de authenticated inesperado en ' || f.proname);
+-    PERFORM pg_temp.exige(has_function_privilege('service_role', f.oid, 'EXECUTE'), 'A1 service_role no ejecuta ' || f.proname);
++    PERFORM pg_temp.exige(has_function_privilege('service_role', f.oid, 'EXECUTE') = (f.proname IN ('cardiolink_usuario_alta_reservar_v1', 'cardiolink_usuario_alta_confirmar_v1', 'cardiolink_usuario_alta_cancelar_v1', 'cardiolink_usuario_incorporar_v1', 'cardiolink_usuario_estado_v1', 'cardiolink_usuario_credencial_emitir_v1', 'cardiolink_usuario_credencial_confirmar_v1', 'cardiolink_usuario_evento_auth_v1')), 'A1 privilegio de service_role inesperado en ' || f.proname || ' (sólo las 8 de escritura; los helpers no son ejecutables por nadie)');
+   END LOOP;
+   FOREACH tabla IN ARRAY ARRAY['cardiolink_usuarios_eventos_v1', 'cardiolink_usuarios_credenciales_v1', 'cardiolink_usuarios_altas_v1'] LOOP
+     r := pg_temp.run('authenticated', adm, format('(SELECT count(*) FROM public.%I)', tabla));
+@@ -80,15 +87,22 @@
+     PERFORM pg_temp.exige(pg_temp.es_err(r, '42501'), 'A2 anon lee ' || tabla);
+     PERFORM pg_temp.exige(pg_temp.ok(pg_temp.svc(format('(SELECT count(*) FROM public.%I)', tabla))), 'A2 service_role no lee ' || tabla);
+   END LOOP;
+-  PERFORM pg_temp.exige(NOT has_table_privilege('service_role', 'public.cardiolink_usuarios_eventos_v1', 'UPDATE') AND NOT has_table_privilege('service_role', 'public.cardiolink_usuarios_eventos_v1', 'DELETE')
+-                        AND NOT has_table_privilege('service_role', 'public.cardiolink_usuarios_eventos_v1', 'TRUNCATE'), 'A3 service_role puede modificar la auditoría');
++  FOREACH tabla IN ARRAY ARRAY['cardiolink_usuarios_eventos_v1', 'cardiolink_usuarios_credenciales_v1', 'cardiolink_usuarios_altas_v1'] LOOP
++    PERFORM pg_temp.exige(NOT has_table_privilege('service_role', 'public.' || tabla, 'INSERT') AND NOT has_table_privilege('service_role', 'public.' || tabla, 'UPDATE') AND NOT has_table_privilege('service_role', 'public.' || tabla, 'DELETE')
++                          AND NOT has_table_privilege('service_role', 'public.' || tabla, 'TRUNCATE'), 'A3 service_role puede escribir ' || tabla || ' directamente (sólo debe leer)');
++    FOREACH ex IN ARRAY ARRAY['INSERT INTO public.' || tabla || ' DEFAULT VALUES', 'UPDATE public.' || tabla || ' SET ' || CASE tabla WHEN 'cardiolink_usuarios_eventos_v1' THEN 'motivo' WHEN 'cardiolink_usuarios_credenciales_v1' THEN 'debe_cambiar' ELSE 'estado' END || ' = NULL', 'DELETE FROM public.' || tabla] LOOP
++      EXECUTE 'SET LOCAL ROLE service_role';
++      BEGIN EXECUTE ex; RESET ROLE; RAISE EXCEPTION 'FALLA A3 service_role ejecutó directo: %', ex;
++      EXCEPTION WHEN insufficient_privilege THEN RESET ROLE; END;
++    END LOOP;
++  END LOOP;
+   BEGIN UPDATE public.cardiolink_usuarios_eventos_v1 SET motivo = 'x' WHERE id = (SELECT min(id) FROM public.cardiolink_usuarios_eventos_v1); RAISE EXCEPTION 'FALLA A3 se pudo UPDATE la auditoría';
+   EXCEPTION WHEN SQLSTATE '55000' THEN NULL; END;
+   BEGIN DELETE FROM public.cardiolink_usuarios_eventos_v1; RAISE EXCEPTION 'FALLA A3 se pudo DELETE la auditoría';
+   EXCEPTION WHEN SQLSTATE '55000' THEN NULL; END;
+   BEGIN TRUNCATE public.cardiolink_usuarios_eventos_v1; RAISE EXCEPTION 'FALLA A3 se pudo TRUNCATE la auditoría';
+   EXCEPTION WHEN SQLSTATE '55000' THEN NULL; END;
+-  INSERT INTO t_res VALUES ('A1-A3 privilegios: anon/PUBLIC nada; authenticated sólo las 5 funciones de lectura; tablas sin acceso de clientes; auditoría inmutable (UPDATE/DELETE/TRUNCATE rechazados incluso como postgres)');
++  INSERT INTO t_res VALUES ('A1-A3 privilegios mínimos: anon/PUBLIC nada; authenticated sólo las 5 funciones de lectura; service_role sólo las 8 de escritura (los helpers no los ejecuta nadie) y sólo LEE las tablas; auditoría inmutable (UPDATE/DELETE/TRUNCATE rechazados incluso como postgres)');
+ END $t$;
+ 
+ DO $t$
+@@ -109,6 +123,12 @@
+   PERFORM pg_temp.exige(pg_temp.es_err(r, '42501') AND r ->> 'msg' LIKE 'permission denied%', 'A5 un admin autenticado ejecutó una función de servicio: ' || r::text);
+   r := pg_temp.run('authenticated', adm, format('public.cardiolink_usuario_estado_v1(%L,%L,false,1)', adm, pg_temp.uid('sec_ext')));
+   PERFORM pg_temp.exige(pg_temp.es_err(r, '42501') AND r ->> 'msg' LIKE 'permission denied%', 'A5 estado ejecutado por un cliente');
++  FOREACH ex IN ARRAY ARRAY['public.cardiolink_usuarios_actor_ok_v1(NULL)', 'public.cardiolink_usuarios_ctx_v1(NULL,NULL,NULL,NULL)', 'public.cardiolink_usuarios_catalogo_v1()', 'public.cardiolink_usuarios_estado_calc_v1(''secretaria'',true,false,false,NULL)'] LOOP
++    FOREACH k IN ARRAY ARRAY['authenticated', 'service_role'] LOOP
++      r := pg_temp.run(k, adm, ex);
++      PERFORM pg_temp.exige(pg_temp.es_err(r, '42501') AND r ->> 'msg' LIKE 'permission denied%', 'A5b helper ' || ex || ' ejecutable por ' || k || ': ' || r::text);
++    END LOOP;
++  END LOOP;
+   r := pg_temp.run('anon', NULL, 'public.cardiolink_usuarios_listar_v1()');
+   PERFORM pg_temp.exige(pg_temp.es_err(r, '42501') AND r ->> 'msg' LIKE 'permission denied%', 'A5 anon ejecutó listar');
+   -- las funciones de servicio revalidan al actor en SQL: ningún actor que no sea owner/admin ACTIVO sirve (secretaria, sin rol, admin inactivo, NULL)
+@@ -126,7 +146,7 @@
+       PERFORM pg_temp.exige(pg_temp.es_err(r, '42501', 'ACTOR_NO_AUTORIZADO'), 'A6 actor ' || k || ' aceptado en ' || left(ex, 60) || ': ' || r::text);
+     END LOOP;
+   END LOOP;
+-  INSERT INTO t_res VALUES ('A4-A6 autorización en el servidor: las lecturas exigen owner/admin ACTIVO (secretaria, sin rol, admin inactivo y sin sesión rechazados); las escrituras no son ejecutables por clientes y revalidan al actor (secretaria, sin rol, admin inactivo, NULL rechazados)');
++  INSERT INTO t_res VALUES ('A4-A6 autorización en el servidor: las lecturas exigen owner/admin ACTIVO (secretaria, sin rol, admin inactivo y sin sesión rechazados); las escrituras no son ejecutables por clientes ni los helpers por nadie, y revalidan al actor (secretaria, sin rol, admin inactivo, NULL rechazados)');
+ END $t$;
+ 
+ -- ayudante: alta completa (reservar + crear cuenta de Auth sintética + confirmar). Devuelve el uid. Deja la cuenta PENDIENTE de cambio de contraseña.
+@@ -135,7 +155,7 @@
+ BEGIN
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_reservar_v1(%L,%L,%L,%L,%L)', adm, s, p_usuario, p_rol, p_prof));
+   PERFORM pg_temp.exige(pg_temp.ok(r), 'alta(' || p_clave || ') reservar: ' || r::text);
+-  u := pg_temp.au(p_clave, p_usuario || '@cardiolink.local');
++  u := pg_temp.au(p_clave, p_usuario || '@cardiolink.local', now(), NULL, s);
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_confirmar_v1(%L,%L,%L)', adm, s, u));
+   PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,estado}' = 'pendiente_cambio_password', 'alta(' || p_clave || ') confirmar: ' || r::text);
+   RETURN u;
+@@ -172,7 +192,7 @@
+   -- B4 confirmar: sin cuenta de Auth no; con la cuenta creada DESPUÉS de la reserva sí
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_confirmar_v1(%L,%L,%L)', adm, s1, gen_random_uuid()));
+   PERFORM pg_temp.exige(pg_temp.es_err(r, '22023', 'CUENTA_AUTH_INVALIDA'), 'B4 confirmar sin cuenta de Auth: ' || r::text);
+-  u := pg_temp.au('sec1', 'qa1u_sec1@cardiolink.local');
++  u := pg_temp.au('sec1', 'qa1u_sec1@cardiolink.local', now(), NULL, s1);
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_confirmar_v1(%L,%L,%L)', adm, s1, u));
+   PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,estado}' = 'pendiente_cambio_password' AND r #>> '{v,repetida}' = 'false', 'B4 confirmar: ' || r::text);
+   PERFORM pg_temp.exige((SELECT active = false AND base_role = 'secretaria' AND professional_id IS NULL AND cardiolink_user_key = 'qa1u_sec1@cardiolink.local' AND created_by = adm FROM public.cardiolink_user_roles WHERE user_id = u), 'B4 la cuenta debe nacer INACTIVA (hasta cambiar la contraseña), con la clave = correo y el alta atribuida al administrador');
+@@ -180,6 +200,7 @@
+   PERFORM pg_temp.exige((SELECT estado = 'confirmada' AND user_id = u FROM public.cardiolink_usuarios_altas_v1 WHERE solicitud_id = s1), 'B4 reserva confirmada');
+   PERFORM pg_temp.exige((SELECT count(*) FROM public.cardiolink_usuarios_eventos_v1 WHERE user_id = u AND accion = 'rol_alta' AND actor = adm AND origen = 'servicio' AND solicitud_id = s1) = 1
+                         AND (SELECT count(*) FROM public.cardiolink_usuarios_eventos_v1 WHERE user_id = u AND accion IN ('alta_confirmada', 'credencial_emitida')) = 2, 'B4 auditoría del alta (rol_alta del trigger con actor y solicitud, alta_confirmada, credencial_emitida)');
++  PERFORM pg_temp.exige(r #>> '{v,emision_id}' = pg_temp.emision(u)::text, 'B4 la confirmación devuelve la emisión que la Edge Function debe citar al confirmar el cambio');
+   PERFORM pg_temp.exige(pg_temp.ctx('sec1') IS NULL, 'B4 una cuenta pendiente de cambio de contraseña NO debe tener acceso (la RLS le ve rol NULL)');
+   r := pg_temp.run('authenticated', u, 'public.cardiolink_mi_credencial_v1()');
+   PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,estado}' = 'pendiente_cambio_password' AND r #>> '{v,debe_cambiar}' = 'true', 'B4 mi_credencial de la cuenta pendiente: ' || r::text);
+@@ -192,7 +213,7 @@
+   PERFORM pg_temp.exige(pg_temp.ok(r), 'B5 reservar médico: ' || r::text);
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_reservar_v1(%L,%L,%L,%L,%L)', adm, gen_random_uuid(), 'qa1u_med1b', 'medico', p1));
+   PERFORM pg_temp.exige(pg_temp.es_err(r, '23505', 'ALTA_EN_CURSO'), 'B5 el mismo profesional con una reserva en curso: ' || r::text);
+-  u := pg_temp.au('med1', 'qa1u_med1@cardiolink.local');
++  u := pg_temp.au('med1', 'qa1u_med1@cardiolink.local', now(), NULL, s2);
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_confirmar_v1(%L,%L,%L)', adm, s2, u));
+   PERFORM pg_temp.exige(pg_temp.ok(r), 'B5 confirmar médico: ' || r::text);
+   PERFORM pg_temp.exige((SELECT professional_id = p1 AND base_role = 'medico' AND NOT active FROM public.cardiolink_user_roles WHERE user_id = u), 'B5 el médico queda vinculado al profesional e inactivo hasta cambiar la contraseña');
+@@ -206,37 +227,47 @@
+ BEGIN
+   -- B6 la confirmación NUNCA adopta una cuenta que no sea la creada para esta reserva
+   s := gen_random_uuid(); r := pg_temp.svc(format('public.cardiolink_usuario_alta_reservar_v1(%L,%L,%L,%L,NULL)', adm, s, 'qa1u_sec3', 'secretaria')); PERFORM pg_temp.exige(pg_temp.ok(r), 'B6 reservar 3');
+-  u := pg_temp.au('sec3', 'qa1u_sec3@cardiolink.local', now() - interval '1 day');   -- cuenta ANTERIOR a la reserva con ese correo
++  u := pg_temp.au('sec3', 'qa1u_sec3@cardiolink.local', now() - interval '1 day', NULL, s);   -- cuenta ANTERIOR a la reserva con ese correo (aun con el vínculo a la solicitud)
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_confirmar_v1(%L,%L,%L)', adm, s, u));
+   PERFORM pg_temp.exige(pg_temp.es_err(r, '22023', 'CUENTA_PREEXISTENTE'), 'B6 no debe adoptar una cuenta anterior a la reserva: ' || r::text);
+   s := gen_random_uuid(); r := pg_temp.svc(format('public.cardiolink_usuario_alta_reservar_v1(%L,%L,%L,%L,NULL)', adm, s, 'qa1u_sec4', 'secretaria')); PERFORM pg_temp.exige(pg_temp.ok(r), 'B6 reservar 4');
+-  u := pg_temp.au('sec4', 'qa1u_sec4@cardiolink.local', now(), now());   -- ya inició sesión
++  u := pg_temp.au('sec4', 'qa1u_sec4@cardiolink.local', now(), now(), s);   -- ya inició sesión
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_confirmar_v1(%L,%L,%L)', adm, s, u));
+   PERFORM pg_temp.exige(pg_temp.es_err(r, '22023', 'CUENTA_PREEXISTENTE'), 'B6 cuenta que ya inició sesión: ' || r::text);
+   s := gen_random_uuid(); r := pg_temp.svc(format('public.cardiolink_usuario_alta_reservar_v1(%L,%L,%L,%L,NULL)', adm, s, 'qa1u_sec5', 'secretaria')); PERFORM pg_temp.exige(pg_temp.ok(r), 'B6 reservar 5');
+-  u := pg_temp.au('sec5', 'otro_correo_qa1u@cardiolink.local');
++  u := pg_temp.au('sec5', 'otro_correo_qa1u@cardiolink.local', now(), NULL, s);
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_confirmar_v1(%L,%L,%L)', adm, s, u));
+   PERFORM pg_temp.exige(pg_temp.es_err(r, '22023', 'CUENTA_AUTH_INVALIDA'), 'B6 correo distinto al reservado: ' || r::text);
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_confirmar_v1(%L,%L,%L)', adm2, s, u));
+   PERFORM pg_temp.exige(pg_temp.es_err(r, '42501', 'ACTOR_NO_AUTORIZADO'), 'B6 otro administrador no confirma la reserva ajena: ' || r::text);
+-  PERFORM pg_temp.exige(NOT EXISTS (SELECT 1 FROM public.cardiolink_user_roles WHERE cardiolink_user_key IN ('qa1u_sec3@cardiolink.local', 'qa1u_sec4@cardiolink.local', 'qa1u_sec5@cardiolink.local')), 'B6 no debió crearse ningún rol');
++  -- B6b una cuenta con el correo reservado que NO fue creada por esta solicitud (sin vínculo o vinculada a otra) tampoco se adopta
++  s := gen_random_uuid(); r := pg_temp.svc(format('public.cardiolink_usuario_alta_reservar_v1(%L,%L,%L,%L,NULL)', adm, s, 'qa1u_sec8', 'secretaria')); PERFORM pg_temp.exige(pg_temp.ok(r), 'B6b reservar 8');
++  u := pg_temp.au('sec8', 'qa1u_sec8@cardiolink.local');   -- sin app_metadata de la solicitud
++  r := pg_temp.svc(format('public.cardiolink_usuario_alta_confirmar_v1(%L,%L,%L)', adm, s, u)); PERFORM pg_temp.exige(pg_temp.es_err(r, '22023', 'CUENTA_NO_VINCULADA'), 'B6b cuenta sin vínculo a la solicitud: ' || r::text);
++  s := gen_random_uuid(); r := pg_temp.svc(format('public.cardiolink_usuario_alta_reservar_v1(%L,%L,%L,%L,NULL)', adm, s, 'qa1u_sec11', 'secretaria')); PERFORM pg_temp.exige(pg_temp.ok(r), 'B6b reservar 11');
++  u := pg_temp.au('sec11', 'qa1u_sec11@cardiolink.local', now(), NULL, gen_random_uuid());   -- vinculada a OTRA solicitud
++  r := pg_temp.svc(format('public.cardiolink_usuario_alta_confirmar_v1(%L,%L,%L)', adm, s, u)); PERFORM pg_temp.exige(pg_temp.es_err(r, '22023', 'CUENTA_NO_VINCULADA'), 'B6b cuenta vinculada a otra solicitud: ' || r::text);
++  PERFORM pg_temp.exige(NOT EXISTS (SELECT 1 FROM public.cardiolink_user_roles WHERE cardiolink_user_key IN ('qa1u_sec3@cardiolink.local', 'qa1u_sec4@cardiolink.local', 'qa1u_sec5@cardiolink.local', 'qa1u_sec8@cardiolink.local', 'qa1u_sec11@cardiolink.local')), 'B6 no debió crearse ningún rol');
+   -- reserva vencida: no se confirma y libera el usuario
+   s := gen_random_uuid(); r := pg_temp.svc(format('public.cardiolink_usuario_alta_reservar_v1(%L,%L,%L,%L,NULL)', adm, s, 'qa1u_sec6', 'secretaria')); PERFORM pg_temp.exige(pg_temp.ok(r), 'B6 reservar 6');
+   UPDATE public.cardiolink_usuarios_altas_v1 SET creada_en = now() - interval '2 hours', vence_en = now() - interval '1 hour' WHERE solicitud_id = s;
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_confirmar_v1(%L,%L,%L)', adm, s, gen_random_uuid()));
+   PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'RESERVA_VENCIDA'), 'B6 reserva vencida: ' || r::text);
++  r := pg_temp.svc(format('public.cardiolink_usuario_alta_reservar_v1(%L,%L,%L,%L,NULL)', adm, s, 'qa1u_sec6', 'secretaria')); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'RESERVA_VENCIDA'), 'B6 repetir una reserva vencida con la misma solicitud no la revive: ' || r::text);
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_reservar_v1(%L,%L,%L,%L,NULL)', adm, gen_random_uuid(), 'qa1u_sec6', 'secretaria'));
+   PERFORM pg_temp.exige(pg_temp.ok(r), 'B6 tras vencer, el usuario queda libre para una reserva nueva: ' || r::text);
+   PERFORM pg_temp.exige((SELECT estado FROM public.cardiolink_usuarios_altas_v1 WHERE solicitud_id = s) = 'vencida', 'B6 la reserva vencida debe quedar marcada "vencida" por la reserva siguiente');
++  r := pg_temp.svc(format('public.cardiolink_usuario_alta_reservar_v1(%L,%L,%L,%L,NULL)', adm, s, 'qa1u_sec6', 'secretaria')); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'ESTADO'), 'B6 una solicitud vencida ya cerrada no se reutiliza: ' || r::text);
+   -- B7 cancelar: libera usuario y profesional; idempotente; no cancela lo confirmado ni lo ajeno
+   s := gen_random_uuid(); r := pg_temp.svc(format('public.cardiolink_usuario_alta_reservar_v1(%L,%L,%L,%L,NULL)', adm, s, 'qa1u_sec7', 'secretaria')); PERFORM pg_temp.exige(pg_temp.ok(r), 'B7 reservar');
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_cancelar_v1(%L,%L)', adm2, s)); PERFORM pg_temp.exige(pg_temp.es_err(r, '42501', 'ACTOR_NO_AUTORIZADO'), 'B7 cancelar reserva ajena');
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_cancelar_v1(%L,%L)', adm, s)); PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,cambio}' = 'true' AND r #>> '{v,estado}' = 'cancelada', 'B7 cancelar: ' || r::text);
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_cancelar_v1(%L,%L)', adm, s)); PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,cambio}' = 'false', 'B7 cancelar repetido idempotente');
++  r := pg_temp.svc(format('public.cardiolink_usuario_alta_reservar_v1(%L,%L,%L,%L,NULL)', adm, s, 'qa1u_sec7', 'secretaria')); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'ESTADO'), 'B7 una solicitud cancelada no se reutiliza: ' || r::text);
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_reservar_v1(%L,%L,%L,%L,NULL)', adm, gen_random_uuid(), 'qa1u_sec7', 'secretaria')); PERFORM pg_temp.exige(pg_temp.ok(r), 'B7 tras cancelar el usuario queda libre');
+-  r := pg_temp.svc(format('public.cardiolink_usuario_alta_confirmar_v1(%L,%L,%L)', adm, s, pg_temp.au('sec7', 'qa1u_sec7@cardiolink.local'))); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'ESTADO'), 'B7 confirmar una reserva cancelada');
++  r := pg_temp.svc(format('public.cardiolink_usuario_alta_confirmar_v1(%L,%L,%L)', adm, s, pg_temp.au('sec7', 'qa1u_sec7@cardiolink.local', now(), NULL, s))); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'ESTADO'), 'B7 confirmar una reserva cancelada');
+   r := pg_temp.svc(format('public.cardiolink_usuario_alta_cancelar_v1(%L,%L)', adm, (SELECT v::uuid FROM t_ctx WHERE k = 'sol_sec1'))); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'ESTADO'), 'B7 cancelar una reserva confirmada');
+-  INSERT INTO t_res VALUES ('B6-B7 una cuenta preexistente (anterior a la reserva, con ingresos, con otro correo) NUNCA se adopta en el alta; reserva vencida y cancelada liberan el usuario; cancelación idempotente y acotada al administrador y al estado');
++  INSERT INTO t_res VALUES ('B6-B7 una cuenta preexistente (anterior a la reserva, con ingresos, con otro correo, sin vínculo con la solicitud o vinculada a otra) NUNCA se adopta en el alta; una solicitud vencida o cancelada no se reutiliza; reserva vencida y cancelada liberan el usuario; cancelación idempotente y acotada al administrador y al estado');
+ END $t$;
+ 
+ -- ===== C · incorporación EXPLÍCITA de cuentas de Auth preexistentes (p. ej. Humberto) =====
+@@ -320,18 +351,20 @@
+   PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,cambio}' = 'false' AND r #>> '{v,estado}' = 'pendiente_cambio_password', 'D1 activar una pendiente no la activa: ' || r::text);
+   PERFORM pg_temp.exige(pg_temp.ctx('sec1') IS NULL, 'D1 sigue sin acceso');
+   -- D2 confirmar el cambio (lo hace la Edge Function tras cambiar la contraseña en Auth)
+-  r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L)', sec));
++  r := pg_temp.cambiar(sec);
+   PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,cambio}' = 'true' AND r #>> '{v,estado}' = 'activa', 'D2 confirmar: ' || r::text);
+   PERFORM pg_temp.exige((SELECT active FROM public.cardiolink_user_roles WHERE user_id = sec) AND (SELECT NOT debe_cambiar AND cambiada_en IS NOT NULL FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = sec), 'D2 cuenta activa y credencial resuelta');
+   PERFORM pg_temp.exige((SELECT count(*) FROM public.cardiolink_usuarios_eventos_v1 WHERE user_id = sec AND accion = 'credencial_confirmada' AND actor = sec AND origen = 'usuario') = 1
+                         AND (SELECT count(*) FROM public.cardiolink_usuarios_eventos_v1 WHERE user_id = sec AND accion = 'activar' AND actor = sec AND origen = 'usuario') = 1, 'D2 auditoría (credencial_confirmada y activar, actor = la propia cuenta, origen usuario)');
+   PERFORM pg_temp.exige(pg_temp.ctx('sec1') = 'secretaria', 'D2 ahora accede como secretaria');
+-  r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L)', sec)); PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,cambio}' = 'false' AND r #>> '{v,estado}' = 'activa', 'D2 confirmar es idempotente');
++  r := pg_temp.cambiar(sec); PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,cambio}' = 'false' AND r #>> '{v,estado}' = 'activa', 'D2 confirmar es idempotente');
++  -- REGLA: las asociaciones son opcionales. Una secretaria sin médicos asociados está activa pero no ve ningún profesional (no se amplían sus permisos)
++  PERFORM pg_temp.exige(pg_temp.ctx('sec1') = 'secretaria' AND pg_temp.run('authenticated', sec, 'public.cardiolink_profesionales_autorizados_secretaria_v1()') -> 'v' = '[]'::jsonb AND (SELECT count(*) FROM public.cardiolink_secretaria_medicos WHERE secretaria_user_id = sec) = 0, 'D2 secretaria activa SIN asociaciones: accede pero no ve profesionales (sin permisos ampliados)');
+   r := pg_temp.run('authenticated', sec, 'public.cardiolink_mi_credencial_v1()'); PERFORM pg_temp.exige(r #>> '{v,estado}' = 'activa' AND r #>> '{v,debe_cambiar}' = 'false', 'D2 mi_credencial tras el cambio');
+   -- D3 asociaciones reutilizadas (RPC original de p1): exigen rol ACTIVO en ambas cuentas
+   r := pg_temp.run('authenticated', adm, format('public.cardiolink_asociar_secretaria_medico_v1(%L,%L,true)', sec, med));
+   PERFORM pg_temp.exige(pg_temp.es_err(r, 'P0001') AND r ->> 'msg' LIKE '%rol activo%', 'D3 no se asocia a un médico que todavía no cambió la contraseña (inactivo): ' || r::text);
+-  PERFORM pg_temp.exige(pg_temp.ok(pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L)', med))), 'D3 confirmar el médico');
++  PERFORM pg_temp.exige(pg_temp.ok(pg_temp.cambiar(med)) AND pg_temp.ctx('med1') = 'medico' AND NOT EXISTS (SELECT 1 FROM public.cardiolink_secretaria_medicos WHERE medico_user_id = med), 'D3 confirmar el médico: queda activo y trabaja SIN secretaria asociada');
+   r := pg_temp.run('authenticated', adm, format('public.cardiolink_asociar_secretaria_medico_v1(%L,%L,true)', sec, med));
+   PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,ok}' = 'true', 'D3 asociar con la RPC original: ' || r::text);
+   r := pg_temp.run('authenticated', sec, 'public.cardiolink_profesionales_autorizados_secretaria_v1()');
+@@ -361,11 +394,11 @@
+     r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,false,%s)', adm, pg_temp.uid(m0), pg_temp.rev(m0))); PERFORM pg_temp.exige(pg_temp.es_err(r, '42501', 'CUENTA_PROTEGIDA'), 'D7 desactivar ' || m0 || ': ' || r::text);
+     r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,true,%s)', adm, pg_temp.uid(m0), pg_temp.rev(m0))); PERFORM pg_temp.exige(pg_temp.es_err(r, '42501', 'CUENTA_PROTEGIDA'), 'D7 activar ' || m0);
+     r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s)', adm, pg_temp.uid(m0), pg_temp.rev(m0))); PERFORM pg_temp.exige(pg_temp.es_err(r, '42501', 'CUENTA_PROTEGIDA'), 'D7 restablecer ' || m0);
+-    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L)', pg_temp.uid(m0))); PERFORM pg_temp.exige(pg_temp.es_err(r, '42501', 'CUENTA_PROTEGIDA'), 'D7 confirmar sobre ' || m0);
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', pg_temp.uid(m0), gen_random_uuid(), gen_random_uuid())); PERFORM pg_temp.exige(pg_temp.es_err(r, '42501', 'CUENTA_PROTEGIDA'), 'D7 confirmar sobre ' || m0);
+   END LOOP;
+   r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,false,1)', adm, gen_random_uuid())); PERFORM pg_temp.exige(pg_temp.es_err(r, '22023', 'NO_ENCONTRADO'), 'D7 cuenta sin rol');
+   r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,NULL,1)', adm, sec)); PERFORM pg_temp.exige(pg_temp.es_err(r, '22023', 'PARAMETRO'), 'D7 estado nulo');
+-  r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L)', pg_temp.uid('nadie'))); PERFORM pg_temp.exige(pg_temp.es_err(r, '42501', 'CUENTA_PROTEGIDA'), 'D7 confirmar sobre una cuenta sin rol');
++  r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', pg_temp.uid('nadie'), gen_random_uuid(), gen_random_uuid())); PERFORM pg_temp.exige(pg_temp.es_err(r, '42501', 'CUENTA_PROTEGIDA'), 'D7 confirmar sobre una cuenta sin rol');
+   -- D8 restablecimiento administrativo: la cuenta queda SIN acceso hasta que el titular cambie la nueva contraseña
+   rv := pg_temp.rev('sec1');
+   r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s,%L)', adm, sec, rv - 1, 'olvidó la contraseña')); PERFORM pg_temp.exige(pg_temp.es_err(r, '40001', 'REVISION'), 'D8 restablecer con revisión vieja');
+@@ -374,11 +407,43 @@
+   PERFORM pg_temp.exige(pg_temp.ctx('sec1') IS NULL AND (SELECT debe_cambiar AND activar_al_confirmar FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = sec), 'D8 sin acceso hasta el cambio; se reactivará al confirmar');
+   PERFORM pg_temp.exige((SELECT count(*) FROM public.cardiolink_usuarios_eventos_v1 WHERE user_id = sec AND accion = 'credencial_emitida' AND actor = adm AND motivo = 'olvidó la contraseña') = 1, 'D8 auditoría del restablecimiento');
+   PERFORM pg_temp.exige(pg_temp.asoc_md5() = pg_temp.asoc_md5() AND (SELECT count(*) FROM public.cardiolink_secretaria_medicos WHERE secretaria_user_id = sec AND activo) = 1, 'D8 las asociaciones siguen vigentes');
+-  PERFORM pg_temp.exige(pg_temp.ok(pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L)', sec))) AND pg_temp.ctx('sec1') = 'secretaria', 'D8 tras el cambio, vuelve el acceso');
++  PERFORM pg_temp.exige(pg_temp.es_err(pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s,NULL,72,172801)', adm, sec, (SELECT revision FROM public.cardiolink_user_roles WHERE user_id = sec))), '22023', 'PARAMETRO'), 'D8 enfriamiento fuera de rango');
++  -- D8c contra el riesgo de un JWT/sesión anterior al restablecimiento: la confirmación exige la emisión vigente, una sesión nueva y que no quede ninguna sesión anterior viva
++  DECLARE e1 uuid := pg_temp.emision(sec); s_old uuid; s_new uuid; s_aj uuid; BEGIN
++    SELECT id INTO s_old FROM auth.sessions WHERE user_id = sec LIMIT 1;   -- la sesión del paso D2 (anterior al restablecimiento)
++    UPDATE auth.sessions SET created_at = now() - interval '1 hour' WHERE id = s_old;
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', sec, e1, s_old)); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'SESION_ANTERIOR') AND pg_temp.ctx('sec1') IS NULL, 'D8c una sesión anterior al restablecimiento NO confirma: ' || r::text);
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', sec, e1, gen_random_uuid())); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'SESION_INVALIDA'), 'D8c sesión inexistente: ' || r::text);
++    s_aj := pg_temp.sesion(pg_temp.uid('med1'));
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', sec, e1, s_aj)); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'SESION_INVALIDA'), 'D8c sesión de OTRA cuenta: ' || r::text);
++    s_new := pg_temp.sesion(sec);   -- sesión nueva, pero la anterior sigue viva (la Edge Function no la revocó)
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', sec, e1, s_new)); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'SESIONES_ANTERIORES') AND pg_temp.ctx('sec1') IS NULL, 'D8c con una sesión anterior viva NO se habilita: ' || r::text);
++    UPDATE auth.sessions SET not_after = now() - interval '1 second' WHERE id = s_old;   -- vencida: ya no cuenta como viva
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', sec, gen_random_uuid(), s_new)); PERFORM pg_temp.exige(pg_temp.es_err(r, '40001', 'CREDENCIAL_CAMBIO'), 'D8c emisión equivocada: ' || r::text);
++    -- restablecimiento doble (carrera entre el cambio del usuario y un nuevo restablecimiento del administrador): la confirmación de la emisión vieja se rechaza
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s,%L)', adm, sec, (SELECT revision FROM public.cardiolink_user_roles WHERE user_id = sec), 'segundo restablecimiento')); PERFORM pg_temp.exige(pg_temp.ok(r) AND pg_temp.emision(sec) <> e1, 'D8c el segundo restablecimiento cambia la emisión: ' || r::text);
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', sec, e1, s_new)); PERFORM pg_temp.exige(pg_temp.es_err(r, '40001', 'CREDENCIAL_CAMBIO') AND pg_temp.ctx('sec1') IS NULL, 'D8c confirmar con la emisión VIEJA tras otro restablecimiento: ' || r::text);
++    -- enfriamiento opcional: la cuenta no se habilita antes de la hora indicada
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s,%L,72,3600)', adm, sec, (SELECT revision FROM public.cardiolink_user_roles WHERE user_id = sec), 'sospecha de compromiso')); PERFORM pg_temp.exige(pg_temp.ok(r), 'D8d restablecer con enfriamiento: ' || r::text);
++    r := pg_temp.cambiar(sec); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'ENFRIAMIENTO') AND pg_temp.ctx('sec1') IS NULL, 'D8d antes de la hora de habilitación no se activa: ' || r::text);
++    UPDATE public.cardiolink_usuarios_credenciales_v1 SET activable_desde = emitida_en WHERE user_id = sec;   -- (simula que pasó la hora)
++    r := pg_temp.cambiar(sec); PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,estado}' = 'activa' AND pg_temp.ctx('sec1') = 'secretaria', 'D8d cumplido el enfriamiento y con la sesión limpia, se habilita: ' || r::text);
++    -- D8e ventana residual CALCULADA a partir de la actividad real de las sesiones que existían al restablecer (vigencia del JWT informada: 8 h = 28800 s)
++    DELETE FROM auth.sessions WHERE user_id = sec;
++    INSERT INTO auth.sessions (id, user_id, created_at, updated_at, refreshed_at) VALUES (gen_random_uuid(), sec, now() - interval '30 days', now() - interval '20 days', (now() - interval '9 hours') AT TIME ZONE 'UTC');   -- última actividad hace 9 h: ya no puede haber tokens vigentes
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s,NULL,72,0,28800)', adm, sec, (SELECT revision FROM public.cardiolink_user_roles WHERE user_id = sec))); PERFORM pg_temp.exige(pg_temp.ok(r) AND (SELECT activable_desde = emitida_en FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = sec), 'D8e sesión inactiva hace 9 h con JWT de 8 h: sin espera: ' || r::text);
++    DELETE FROM auth.sessions WHERE user_id = sec;
++    INSERT INTO auth.sessions (id, user_id, created_at, updated_at, refreshed_at) VALUES (gen_random_uuid(), sec, now() - interval '30 days', now() - interval '20 days', (now() - interval '2 hours') AT TIME ZONE 'UTC');   -- activa hace 2 h: un token podría vivir hasta 6 h más
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s,NULL,72,0,28800)', adm, sec, (SELECT revision FROM public.cardiolink_user_roles WHERE user_id = sec))); PERFORM pg_temp.exige(pg_temp.ok(r) AND (SELECT activable_desde - emitida_en BETWEEN interval '5 hours 59 minutes' AND interval '6 hours 1 minute' FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = sec), 'D8e sesión activa hace 2 h con JWT de 8 h: espera de ~6 h: ' || r::text);
++    DELETE FROM auth.sessions WHERE user_id = sec; PERFORM pg_temp.sesion(sec, now());
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s,NULL,72,0,100)', adm, sec, (SELECT revision FROM public.cardiolink_user_roles WHERE user_id = sec))); PERFORM pg_temp.exige(pg_temp.es_err(r, '22023', 'PARAMETRO'), 'D8e vigencia de JWT fuera de rango');
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s)', adm, sec, (SELECT revision FROM public.cardiolink_user_roles WHERE user_id = sec))); PERFORM pg_temp.exige(pg_temp.ok(r) AND (SELECT activable_desde = emitida_en FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = sec), 'D8e sin informar la vigencia (olvido de contraseña) no hay espera: ' || r::text);
++    PERFORM pg_temp.cambiar(sec);   -- deja la cuenta como estaba para el resto de la suite
++  END;
+   -- D8b una cuenta DESACTIVADA por el administrador no se reactiva sola al restablecer ni al cambiar la contraseña
+   PERFORM pg_temp.exige(pg_temp.ok(pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,false,%s)', adm, sec, pg_temp.rev('sec1')))), 'D8b desactivar');
+   r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s)', adm, sec, pg_temp.rev('sec1'))); PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,estado}' = 'desactivada', 'D8b restablecer una desactivada la deja desactivada: ' || r::text);
+-  r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L)', sec)); PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,estado}' = 'desactivada' AND pg_temp.ctx('sec1') IS NULL, 'D8b cambiar la contraseña no reactiva una cuenta desactivada: ' || r::text);
++  r := pg_temp.cambiar(sec); PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,estado}' = 'desactivada' AND pg_temp.ctx('sec1') IS NULL, 'D8b cambiar la contraseña no reactiva una cuenta desactivada: ' || r::text);
+   r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,true,%s)', adm, sec, pg_temp.rev('sec1'))); PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,estado}' = 'activa' AND pg_temp.ctx('sec1') = 'secretaria', 'D8b reactivar explícitamente');
+   INSERT INTO t_res VALUES ('D1-D8 ciclo de vida: la cuenta nueva/restablecida NO tiene acceso hasta que el servidor confirma el cambio de contraseña; desactivar/reactivar con revisión e idempotencia; asociaciones conservadas (hash idéntico) y restauradas; owner/admin protegidos; una cuenta desactivada no se reactiva sola');
+ END $t$;
+@@ -391,7 +456,7 @@
+   r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,false,%s)', adm, u9, pg_temp.rev('sec9')));
+   PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,cambio}' = 'true' AND r #>> '{v,estado}' = 'desactivada', 'D9 desactivar una pendiente: ' || r::text);
+   PERFORM pg_temp.exige((SELECT NOT activar_al_confirmar FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = u9) AND (SELECT count(*) FROM public.cardiolink_usuarios_eventos_v1 WHERE user_id = u9 AND accion = 'desactivar' AND actor = adm) = 1, 'D9 bandera y auditoría explícita');
+-  r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L)', u9));
++  r := pg_temp.cambiar(u9);
+   PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,estado}' = 'desactivada' AND pg_temp.ctx('sec9') IS NULL, 'D9 al cambiar la contraseña NO se activa (la desactivó el administrador): ' || r::text);
+   r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,true,%s)', adm, u9, pg_temp.rev('sec9')));
+   PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,estado}' = 'activa' AND pg_temp.ctx('sec9') = 'secretaria', 'D9 reactivar: ' || r::text);
+@@ -402,11 +467,27 @@
+   PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,cambio}' = 'true' AND r #>> '{v,estado}' = 'pendiente_cambio_password' AND pg_temp.ctx('sec10') IS NULL, 'D10 reactivar una pendiente no salta el cambio obligatorio: ' || r::text);
+   -- D11 contraseña temporal vencida: no se confirma; hay que restablecer
+   UPDATE public.cardiolink_usuarios_credenciales_v1 SET emitida_en = now() - interval '3 hours', expira_en = now() - interval '1 hour' WHERE user_id = u10;
+-  r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L)', u10));
++  r := pg_temp.cambiar(u10);
+   PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'CREDENCIAL_VENCIDA') AND pg_temp.ctx('sec10') IS NULL, 'D11 credencial vencida: ' || r::text);
++  PERFORM pg_temp.exige((SELECT x ->> 'estado' FROM jsonb_array_elements(pg_temp.run('authenticated', adm, 'public.cardiolink_usuarios_listar_v1()') #> '{v,cuentas}') x WHERE (x ->> 'user_id')::uuid = u10) = 'password_temporal_vencida', 'D11 el listado distingue "contraseña temporal vencida" de "pendiente" y de "desactivada"');
++  PERFORM pg_temp.exige(pg_temp.run('authenticated', u10, 'public.cardiolink_mi_credencial_v1()') #>> '{v,estado}' = 'password_temporal_vencida', 'D11 mi_credencial informa password_temporal_vencida');
+   r := pg_temp.run('authenticated', u10, 'public.cardiolink_mi_credencial_v1()'); PERFORM pg_temp.exige(r #>> '{v,vencida}' = 'true', 'D11 mi_credencial informa la vencida');
+   r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s,NULL,48)', adm, u10, pg_temp.rev('sec10'))); PERFORM pg_temp.exige(pg_temp.ok(r), 'D11 restablecer: ' || r::text);
+-  r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L)', u10)); PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,estado}' = 'activa' AND pg_temp.ctx('sec10') = 'secretaria', 'D11 tras restablecer y cambiar, queda activa: ' || r::text);
++  r := pg_temp.cambiar(u10); PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,estado}' = 'activa' AND pg_temp.ctx('sec10') = 'secretaria', 'D11 tras restablecer y cambiar, queda activa: ' || r::text);
++  -- D12 los cinco estados son inequívocos en el listado (activa / pendiente / contraseña temporal vencida / desactivada / protegida)
++  DECLARE u12 uuid; u13 uuid; BEGIN
++    u12 := pg_temp.alta('sec12', 'qa1u_sec12', 'secretaria');
++    u13 := pg_temp.alta('sec13', 'qa1u_sec13', 'secretaria'); PERFORM pg_temp.exige(pg_temp.ok(pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,false,%s)', adm, u13, pg_temp.rev('sec13')))), 'D12 desactivar sec13');
++    r := pg_temp.run('authenticated', adm, 'public.cardiolink_usuarios_listar_v1()');
++    PERFORM pg_temp.exige((SELECT x ->> 'estado' FROM jsonb_array_elements(r #> '{v,cuentas}') x WHERE (x ->> 'user_id')::uuid = u12) = 'pendiente_cambio_password'
++                          AND (SELECT x ->> 'estado' FROM jsonb_array_elements(r #> '{v,cuentas}') x WHERE (x ->> 'user_id')::uuid = u13) = 'desactivada'
++                          AND (SELECT x ->> 'estado' FROM jsonb_array_elements(r #> '{v,cuentas}') x WHERE (x ->> 'user_id')::uuid = u9) = 'activa'
++                          AND (SELECT x ->> 'estado' FROM jsonb_array_elements(r #> '{v,cuentas}') x WHERE (x ->> 'user_id')::uuid = adm) = 'protegida'
++                          AND (SELECT count(DISTINCT x ->> 'estado') FROM jsonb_array_elements(r #> '{v,cuentas}') x WHERE (x ->> 'user_id')::uuid IN (u12, u13, u9, adm, u10)) = 4, 'D12 estados distintos e inequívocos: ' || (SELECT string_agg(DISTINCT x ->> 'estado', ',') FROM jsonb_array_elements(r #> '{v,cuentas}') x));
++    -- una desactivada por el administrador, con la contraseña temporal vencida, SIGUE siendo desactivada (no se confunde con la vencida)
++    UPDATE public.cardiolink_usuarios_credenciales_v1 SET emitida_en = now() - interval '3 hours', expira_en = now() - interval '1 hour' WHERE user_id = u13;
++    PERFORM pg_temp.exige(pg_temp.run('authenticated', u13, 'public.cardiolink_mi_credencial_v1()') #>> '{v,estado}' = 'desactivada', 'D12 desactivada + temporal vencida sigue siendo desactivada');
++  END;
+   INSERT INTO t_res VALUES ('D9-D11 pendientes: desactivada por el administrador no se activa sola; reactivarla no salta el cambio obligatorio; contraseña temporal vencida se rechaza y se resuelve restableciendo');
+ END $t$;
+ 
+@@ -495,11 +576,14 @@
+          AND p.prosrc ~* '(insert\s+into|update|delete\s+from)\s+(auth\.|"auth"\.)';
+   PERFORM pg_temp.exige(n = 0, 'G2 ninguna función del módulo escribe en el esquema auth (' || n || ')');
+   SELECT count(*) INTO n FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND (p.proname LIKE 'cardiolink\_usuario\_%' ESCAPE '\' OR p.proname LIKE 'cardiolink\_usuarios\_%' ESCAPE '\' OR p.proname = 'cardiolink_mi_credencial_v1')
+-         AND p.prosrc ~* '(auth\.sessions|refresh_tokens|auth\.identities|encrypted_password)';
+-  PERFORM pg_temp.exige(n = 0, 'G2 ninguna función del módulo toca sesiones, tokens, identidades ni contraseñas de Auth (' || n || ')');
++         AND p.prosrc ~* '(refresh_tokens|auth\.identities|encrypted_password)';
++  PERFORM pg_temp.exige(n = 0, 'G2 ninguna función del módulo toca tokens, identidades ni contraseñas de Auth (' || n || ')');
++  -- auth.sessions: SÓLO se LEE (nunca se escribe: ya lo garantiza el chequeo anterior) y sólo en credencial_confirmar_v1
++  SELECT count(*) INTO n FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.prosrc ~* 'auth\.sessions' AND p.proname NOT IN ('cardiolink_usuario_credencial_confirmar_v1', 'cardiolink_usuario_credencial_emitir_v1');
++  PERFORM pg_temp.exige(n = 0, 'G2 sólo credencial_confirmar_v1 y credencial_emitir_v1 leen auth.sessions (' || n || ')');
+   SELECT count(*) INTO n FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND (p.proname LIKE 'cardiolink\_usuario\_%' ESCAPE '\' OR p.proname LIKE 'cardiolink\_usuarios\_%' ESCAPE '\' OR p.proname = 'cardiolink_mi_credencial_v1')
+          AND p.prosrc ~* '(insert\s+into|update|delete\s+from)\s+public\.cardiolink_(atenciones|secretaria_medicos|secretaria_medicos_eventos_v1|pacientes|hc_)';
+   PERFORM pg_temp.exige(n = 0, 'G3 ninguna función del módulo escribe la configuración legacy, las asociaciones ni datos clínicos (' || n || ')');
+   PERFORM pg_temp.exige((SELECT md5(payload::text) FROM public.cardiolink_atenciones WHERE id = '__cardiolink_config_v1') = (SELECT v FROM t_ctx WHERE k = 'cfg'), 'G3 la configuración legacy debe quedar idéntica tras toda la suite');
+-  INSERT INTO t_res VALUES ('G1-G3 sin secretos en tablas ni eventos; ninguna función escribe en Auth (ni sesiones, tokens, identidades o contraseñas), en asociaciones, en datos clínicos ni en la configuración legacy (hash idéntico tras la suite)');
++  INSERT INTO t_res VALUES ('G1-G3 sin secretos en tablas ni eventos; ninguna función escribe en Auth (ni sesiones, tokens, identidades o contraseñas; las sesiones sólo se LEEN para confirmar el cambio), en asociaciones, en datos clínicos ni en la configuración legacy (hash idéntico tras la suite)');
+ END $t$;
+--- a/tests/qa-usuarios-v1/stubs.sql
++++ b/tests/qa-usuarios-v1/stubs.sql
+@@ -16,6 +16,9 @@
+   id uuid primary key, email text, created_at timestamptz default now(), updated_at timestamptz default now(), last_sign_in_at timestamptz, email_confirmed_at timestamptz,
+   banned_until timestamptz, deleted_at timestamptz, is_sso_user boolean not null default false, is_anonymous boolean not null default false, raw_app_meta_data jsonb default '{}'::jsonb);
+ 
++-- auth.sessions: sólo las columnas que usa el Bloque 1 (en STAGING: id y user_id NOT NULL; created_at y not_after nullables; FK a auth.users con cascade; sin triggers)
++create table auth.sessions (id uuid primary key, user_id uuid not null references auth.users (id) on delete cascade, created_at timestamptz, updated_at timestamptz, not_after timestamptz, refreshed_at timestamp);
++
+ -- cardiolink_user_roles: definición real (migración finanzas_v5 + professional_id + índice único parcial que existe en STAGING y Production)
+ create table public.cardiolink_user_roles (
+   user_id uuid primary key references auth.users (id) on update restrict on delete cascade,
+--- a/tests/qa-usuarios-v1/ensayo-qa.html
++++ b/tests/qa-usuarios-v1/ensayo-qa.html
+@@ -45,6 +45,14 @@
+     ['una cuenta de Auth anterior a la reserva se adoptaría', "IF au.created_at < v.creada_en THEN", "IF false THEN"],
+     ['la incorporación no exigiría reescribir el correo', "IF lower(btrim(coalesce(p_email_confirmado, ''))) <> lower(au.email) THEN", "IF false THEN"],
+     ['las cuentas owner/admin se podrían activar/desactivar', "IF r.base_role IN ('owner', 'admin') OR p_user_id = p_actor THEN RAISE EXCEPTION 'Cuenta protegida: no se modifica", "IF false THEN RAISE EXCEPTION 'Cuenta protegida: no se modifica"],
++    ['una sesión anterior al restablecimiento podría confirmar el cambio', "IF v_sc < c.emitida_en THEN", "IF false THEN"],
++    ['la confirmación aceptaría una emisión vieja (carrera con un nuevo restablecimiento)', "IF p_emision <> c.emision_id THEN", "IF false THEN"],
++    ['quedarían sesiones anteriores vivas al habilitar la cuenta', "IF EXISTS (SELECT 1 FROM auth.sessions o WHERE", "IF false AND EXISTS (SELECT 1 FROM auth.sessions o WHERE"],
++    ['no se respetaría el enfriamiento posterior a un restablecimiento', "IF now() < c.activable_desde THEN", "IF false THEN"],
++    ['se adoptaría una cuenta de Auth no vinculada a la solicitud', "IF au.raw_app_meta_data ->> 'cardiolink_solicitud' IS DISTINCT FROM p_solicitud::text THEN", "IF false THEN"],
++    ['una solicitud cancelada o vencida podría reutilizarse', "IF v_prev.estado IN ('cancelada', 'vencida') THEN RAISE EXCEPTION", "IF false THEN RAISE EXCEPTION"],
++    ['la estructura permitiría confundir "vencida" con "pendiente"', "WHEN coalesce(p_debe_cambiar, false) AND coalesce(p_activar_al_confirmar, false) AND p_expira_en < now() THEN 'password_temporal_vencida'", "WHEN false THEN 'password_temporal_vencida'"],
++    ['la ventana residual del JWT no se calcularía', "IF v_ult IS NOT NULL THEN v_act := greatest(v_act, v_ult + make_interval(secs => p_jwt_exp_seg)); END IF;", "IF false THEN NULL; END IF;"],
+     ['una contraseña temporal vencida se aceptaría', "IF c.expira_en < now() THEN RAISE EXCEPTION 'La contraseña temporal venció", "IF false THEN RAISE EXCEPTION 'La contraseña temporal venció"],
+     ['un cambio con revisión vieja se aplicaría', "IF p_revision_esperada IS NULL OR r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '40001', HINT = 'REVISION'; END IF;\n    PERFORM public.cardiolink_usuarios_ctx_v1(p_actor, 'servicio', NULL, p_motivo);\n    UPDATE public.cardiolink_user_roles SET active = true", "PERFORM public.cardiolink_usuarios_ctx_v1(p_actor, 'servicio', NULL, p_motivo);\n    UPDATE public.cardiolink_user_roles SET active = true"]];
+   for (const [desc, de, a] of MUT) {

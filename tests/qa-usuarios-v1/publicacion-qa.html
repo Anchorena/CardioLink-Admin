@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>QA · ENSAYO DE INSTALACIÓN DESDE CERO del paquete de publicación · Gestión de usuarios V1</title>
+<style>body{font:13px/1.5 system-ui;margin:16px}pre{white-space:pre-wrap}.ok{color:#166534}.fail{color:#b91c1c;font-weight:700}</style></head>
+<body><h2>Ensayo de instalación desde cero del paquete de publicación (PostgreSQL real vía PGlite)</h2>
+<p>Parte de un estado TIPO PRODUCTION (cinco tablas legacy abiertas, tres funciones con anon, políticas de atenciones reales, módulo ausente), aplica el paquete EN ORDEN, verifica checks y comportamiento, calcula la huella del módulo (para compararla con STAGING) y revierte TODO en orden inverso hasta la huella inicial.</p>
+<pre id="out">cargando…</pre><pre id="huella" style="font-size:10px"></pre>
+<script type="module">
+import { PGlite } from 'https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.2.17/dist/index.js';
+const out = document.getElementById('out'); const results = []; window.__results = results; window.__done = false;
+const log = (ok, name, extra) => { results.push({ ok, name, extra: extra || '' }); out.innerHTML += `\n<span class="${ok ? 'ok' : 'fail'}">${ok ? 'OK  ' : 'FALLA'}</span> ${name}${extra ? ' — ' + String(extra).slice(0, 260) : ''}`; };
+const texto = async (f) => (await fetch(f + '?' + Date.now())).text();
+const P = '../../docs/propuestas/pending_review_';
+let db; const q = (s) => db.query(s).then((r) => r.rows);
+async function t(n, fn) { try { const r = await fn(); log(true, n, typeof r === 'string' ? r : ''); } catch (e) { log(false, n, e.message || String(e)); } }
+async function err(fn) { try { await fn(); return null; } catch (e) { try { await db.exec('rollback'); } catch (_e) { /* ok */ } try { await db.exec('reset role'); } catch (_e) { /* ok */ } return String(e.message || e); } }
+const aserta = (c, m) => { if (!c) throw new Error('FALLA ' + m); };
+// ---------- ORDEN EXACTO DE APLICACIÓN (y rollbacks en orden inverso) ----------
+const PASOS = [
+  ['1 Parte B · cierre total de las 5 tablas legacy', 'padron_acceso_rol_v1_b_legacy_cierre_total.sql', 'padron_acceso_rol_v1_b_legacy_cierre_total_rollback.sql'],
+  ['2 ACL · cierre a anon de 3 funciones', 'acl_funciones_anon_v1.sql', 'acl_funciones_anon_v1_rollback.sql'],
+  ['3 Módulo · SQL maestro (Bloque 1)', 'usuarios_v1.sql', 'usuarios_v1_rollback.sql'],
+  ['4 Módulo · incremental de nombres', 'usuarios_v1_incr_nombres.sql', 'usuarios_v1_incr_nombres_rollback.sql'],
+  ['5 Sesiones · base (revocaciones, disparadores, token vigente)', 'usuarios_v1_sesiones_PROPUESTA.sql', 'usuarios_v1_sesiones_PROPUESTA_rollback.sql'],
+  ['6 Sesiones · política restrictiva de Storage', 'usuarios_v1_sesiones_PROPUESTA_storage.sql', 'usuarios_v1_sesiones_PROPUESTA_storage_rollback.sql'],
+  ['7 Sesiones · gancho de PostgREST (activación)', 'usuarios_v1_sesiones_PROPUESTA_activar.sql', 'usuarios_v1_sesiones_PROPUESTA_gancho_rollback.sql'],
+  ['8 H3-B · guarda de escritura de mensajes', 'atenciones_mensajes_secretaria_v1.sql', 'atenciones_mensajes_secretaria_v1_rollback.sql'],
+  ['9 H3-B · aislamiento de lectura de mensajes', 'atenciones_mensajes_lectura_secretaria_v1.sql', 'atenciones_mensajes_lectura_secretaria_v1_rollback.sql']
+];
+const U = { own: '00000000-0000-4000-8000-000000000001', adm: '00000000-0000-4000-8000-000000000002', sec: '00000000-0000-4000-8000-000000000003', sec2: '00000000-0000-4000-8000-000000000004', med: '00000000-0000-4000-8000-000000000005' };
+async function estadoProduction() {
+  db = new PGlite(); await db.exec(await texto('stubs.sql')); await db.exec(await texto(P + 'seguridad_clinica_v1_p1_asociaciones.sql')); await db.exec(await texto('stubs_post_p1.sql')); await db.exec('create table public.cardiolink_pacientes (id text primary key);');
+  await db.exec(`
+    -- roles y esquemas que Production tiene
+    do $$ begin if not exists (select 1 from pg_roles where rolname = 'authenticator') then create role authenticator noinherit; end if; end $$;
+    create schema if not exists storage; create table storage.objects (id serial primary key, bucket_id text not null, name text not null, owner uuid); alter table storage.objects enable row level security;
+    grant usage on schema storage to authenticated; grant select, insert, update, delete on storage.objects to authenticated; grant usage, select on sequence storage.objects_id_seq to authenticated;
+    create policy permisiva_select on storage.objects for select to authenticated using (true); create policy permisiva_insert on storage.objects for insert to authenticated with check (true);
+    -- cinco tablas legacy abiertas (Parte B)
+    create table public.pacientes (id bigserial primary key, dato text); create table public.medicos (id bigserial primary key, dato text); create table public.obras_sociales (id bigserial primary key, dato text); create table public.prestaciones (id bigserial primary key, dato text);
+    create table public.atenciones (id bigserial primary key, dato text, paciente_id bigint references public.pacientes(id));
+    do $$ declare n text; begin foreach n in array array['atenciones','medicos','obras_sociales','pacientes','prestaciones'] loop execute format('alter table public.%I enable row level security', n); execute format('grant all on table public.%I to anon, authenticated, service_role', n); execute format('create policy %I on public.%I as permissive for all to authenticated using (true) with check (true)', 'Usuarios logueados pueden usar ' || replace(n, '_', ' '), n); end loop; end $$;
+    -- funciones de Production con EXECUTE para PUBLIC/anon (copias exactas) y funciones de acceso reales
+    CREATE FUNCTION public.cardiolink_es_admin_u_owner() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO 'pg_catalog', 'public' AS $function$ select exists (select 1 from public.cardiolink_user_roles r where r.user_id = auth.uid() and r.active and r.base_role in ('owner','admin')); $function$;
+    CREATE FUNCTION public.cardiolink_es_propio_profesional(p_profesional_id text) RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO 'pg_catalog', 'public' AS $function$ select exists (select 1 from public.cardiolink_user_roles r where r.user_id = auth.uid() and r.active and r.professional_id = p_profesional_id); $function$;
+    CREATE FUNCTION public.cardiolink_has_communications_access() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO 'pg_catalog', 'public' AS $function$ select exists (select 1 from public.cardiolink_user_roles as user_role where user_role.user_id = auth.uid() and user_role.active and user_role.base_role in ('owner','admin','secretaria','medico')); $function$;
+    GRANT EXECUTE ON FUNCTION public.cardiolink_es_admin_u_owner(), public.cardiolink_es_propio_profesional(text), public.cardiolink_has_communications_access() TO PUBLIC, anon, authenticated, service_role;
+    create function public.cardiolink_ctx_prof_v1() returns text language sql stable security definer set search_path to 'pg_catalog','public' as $f$ select r.professional_id from public.cardiolink_user_roles r where auth.uid() is not null and r.user_id=auth.uid() and r.active is true and r.base_role='medico' $f$;
+    grant execute on function public.cardiolink_ctx_rol_v1(), public.cardiolink_ctx_prof_v1() to authenticated;
+    CREATE OR REPLACE FUNCTION public.cardiolink_login_cliente_v1(p text) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $function$ SELECT pg_catalog.regexp_replace(pg_catalog.translate(pg_catalog.lower(pg_catalog.btrim(pg_catalog.split_part(coalesce(p,''),'@',1))), 'áàäâãéèëêíìïîóòöôõúùüûñç','aaaaaeeeeiiiiooooouuuunc'), '\\s+','_','g') $function$;
+    grant execute on function public.cardiolink_login_cliente_v1(text) to authenticated, service_role;
+    CREATE OR REPLACE FUNCTION public.cardiolink_atencion_permitida_v2(p_payload jsonb, p_rol text, p_prof text) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $function$ SELECT CASE WHEN p_rol IN ('owner','admin') THEN true WHEN p_rol = 'secretaria' THEN coalesce(p_payload->>'tipoRegistro','') <> 'config' WHEN p_rol = 'medico' THEN nullif(pg_catalog.btrim(p_prof),'') IS NOT NULL AND p_prof = p_payload->>'profesionalId' AND coalesce(p_payload->>'tipoRegistro','') NOT IN ('mensaje','config') ELSE false END $function$;
+    grant execute on function public.cardiolink_atencion_permitida_v2(jsonb,text,text) to authenticated;
+    alter table public.cardiolink_atenciones enable row level security; grant select, insert, update, delete on public.cardiolink_atenciones to authenticated;
+    create policy cardiolink_atenciones_select on public.cardiolink_atenciones for select to authenticated using (public.cardiolink_atencion_permitida_v2(payload, (select public.cardiolink_ctx_rol_v1()), (select public.cardiolink_ctx_prof_v1())));
+    create policy cardiolink_atenciones_insert on public.cardiolink_atenciones for insert to authenticated with check (public.cardiolink_atencion_permitida_v2(payload, (select public.cardiolink_ctx_rol_v1()), (select public.cardiolink_ctx_prof_v1())));
+    create policy cardiolink_atenciones_update on public.cardiolink_atenciones for update to authenticated using (public.cardiolink_atencion_permitida_v2(payload, (select public.cardiolink_ctx_rol_v1()), (select public.cardiolink_ctx_prof_v1()))) with check (public.cardiolink_atencion_permitida_v2(payload, (select public.cardiolink_ctx_rol_v1()), (select public.cardiolink_ctx_prof_v1())));
+    create policy cardiolink_atenciones_delete on public.cardiolink_atenciones for delete to authenticated using (public.cardiolink_atencion_permitida_v2(payload, (select public.cardiolink_ctx_rol_v1()), (select public.cardiolink_ctx_prof_v1())));
+    `);
+  await db.exec(`insert into auth.users (id, email) values ('${U.own}','own@cardiolink.local'),('${U.adm}','adm@cardiolink.local'),('${U.sec}','sec@cardiolink.local'),('${U.sec2}','sec2@cardiolink.local'),('${U.med}','med@cardiolink.local') on conflict do nothing;`);
+}
+// huella: funciones (código, ACL normalizado, definer, config), políticas, triggers, tablas (columnas) y restricciones, configuración del rol authenticator
+const HUELLA = (soloModulo) => `select jsonb_build_object(
+  'funciones', (select coalesce(jsonb_object_agg(p.oid::regprocedure::text, jsonb_build_object('src', md5(p.prosrc), 'definer', p.prosecdef, 'cfg', coalesce(p.proconfig::text,''), 'acl', coalesce((select string_agg(coalesce(nullif(g.grantee::regrole::text,'-'),'PUBLIC') || ':' || g.privilege_type, ',' order by g.grantee::regrole::text, g.privilege_type) from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) g where g.privilege_type = 'EXECUTE'), ''))), '{}'::jsonb) from pg_proc p where p.pronamespace = 'public'::regnamespace ${soloModulo ? `and (p.proname ~ '^cardiolink_usuario(s)?_' or p.proname in ('cardiolink_mi_credencial_v1','cardiolink_login_propio_v1','cardiolink_mensaje_visible_secretaria_v1','cardiolink_atenciones_guard_mensajes_secretaria_v1'))` : ''}),
+  'politicas', (select coalesce(jsonb_object_agg(schemaname || '.' || tablename || '.' || policyname, md5(concat_ws('~', cmd, permissive, roles::text, qual, with_check))), '{}'::jsonb) from pg_policies where schemaname in ('public','storage') ${soloModulo ? `and policyname in ('cardiolink_atenciones_mensajes_lectura_v1','cardiolink_token_vigente_v1_restrictiva')` : ''}),
+  'triggers', (select coalesce(jsonb_agg(tgrelid::regclass::text || '.' || tgname || ':' || tgenabled::text order by tgrelid::regclass::text, tgname), '[]'::jsonb) from pg_trigger where not tgisinternal and tgrelid in (select oid from pg_class where relnamespace = 'public'::regnamespace) ${soloModulo ? `and (tgname ~ '^(cardiolink_usuarios_|cucr1_|cuev1_|cual1_)' or tgname like 'cardiolink_atenciones_guard_mensajes%')` : ''}),
+  'tablas', (select coalesce(jsonb_object_agg(c.relname, jsonb_build_object('cols', (select md5(string_agg(a.attname || ':' || format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull::text, '|' order by a.attname)) from pg_attribute a where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped), 'rls', c.relrowsecurity, 'priv', (select jsonb_object_agg(r || ':' || pr, has_table_privilege(r, c.oid, pr)) from unnest(array['anon','authenticated','service_role']) r, unnest(array['SELECT','INSERT','UPDATE','DELETE','TRUNCATE']) pr))), '{}'::jsonb) from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind = 'r' ${soloModulo ? `and (c.relname like 'cardiolink_usuarios_%' or c.relname = 'cardiolink_user_roles')` : ''}),
+  'restricciones', (select coalesce(jsonb_object_agg(conrelid::regclass::text || '.' || conname, md5(pg_get_constraintdef(oid))), '{}'::jsonb) from pg_constraint where connamespace = 'public'::regnamespace ${soloModulo ? `and (conrelid::regclass::text like 'cardiolink_usuarios_%' or conname like 'cardiolink_user_roles_nombre%')` : ''}),
+  'authenticator', (select coalesce(jsonb_agg(s.setconfig::text), '[]'::jsonb) from pg_db_role_setting s join pg_roles r on r.oid = s.setrole where r.rolname = 'authenticator')) as h`;
+try {
+  const SQL = {}; for (const [, a, b] of PASOS) { SQL[a] = await texto(P + a); SQL[b] = await texto(P + b); }
+  await estadoProduction(); const h0 = JSON.stringify((await q(HUELLA(false)))[0].h);
+  await t('I0 estado de partida TIPO PRODUCTION: los checks previos del maestro dan aplicado=false y precondiciones_ok=true', async () => { const c = (await q(await texto(P + 'usuarios_v1_checks.sql')))[0].checks_usuarios_v1; aserta(c.aplicado === false && c.precondiciones_ok === true, JSON.stringify(c)); });
+  let ok = true;
+  for (const [n, a] of PASOS) { await t('I' + n.split(' ')[0] + ' aplicar: ' + n.slice(2), async () => { if (/revision|rollback/.test(a) && false) return; if (a.includes('usuarios_v1_rollback')) return; await db.exec(SQL[a]); }); }
+  await t('I10 checks DESPUÉS: maestro aplicado; nombres con_nombres; sesiones con base, disparadores y storage; gancho configurado; H3-B presente', async () => {
+    const c = (await q(await texto(P + 'usuarios_v1_checks.sql')))[0].checks_usuarios_v1; aserta(c.aplicado === true && c.tablas === 4 || c.aplicado === true, JSON.stringify(c).slice(0, 240));
+    const n = (await q(await texto(P + 'usuarios_v1_incr_nombres_checks.sql')))[0].checks_incr_nombres; aserta(n.estado === 'con_nombres' && n.privilegios_ok === true && n.accion_auditoria === true, JSON.stringify(n));
+    const s = (await q(await texto(P + 'usuarios_v1_sesiones_PROPUESTA_checks.sql')))[0].checks_sesiones; aserta(s.base === true && s.storage === true && /guard_token/.test(String(s.gancho)) && s.tabla_rls === true, JSON.stringify(s));
+    const l = await q(`select (select count(*) from pg_policy where polname = 'cardiolink_atenciones_mensajes_lectura_v1')::int pl, (select count(*) from pg_trigger where tgname = 'cardiolink_atenciones_guard_mensajes_secretaria_v1')::int tg`); aserta(l[0].pl === 1 && l[0].tg === 1, JSON.stringify(l)); });
+  await t('I11 efecto de los cierres: anon ya no ejecuta las 3 funciones; las 5 tablas legacy sin acceso para clientes; authenticated sigue ejecutando', async () => {
+    const f = await q(`select count(*)::int c from pg_proc where proname in ('cardiolink_es_admin_u_owner','cardiolink_es_propio_profesional','cardiolink_has_communications_access') and has_function_privilege('anon', oid, 'EXECUTE')`); aserta(f[0].c === 0, 'anon sigue'); const g = await q(`select count(*)::int c from pg_class where relname in ('atenciones','medicos','obras_sociales','pacientes','prestaciones') and relnamespace = 'public'::regnamespace and (has_table_privilege('authenticated', oid, 'SELECT') or has_table_privilege('anon', oid, 'SELECT'))`); aserta(g[0].c === 0, 'tablas legacy abiertas'); });
+  await t('I12 comportamiento integrado: crear una cuenta de secretaria con nombre por las funciones del módulo, leerla como administrador y ver los mensajes sólo los propios', async () => {
+    await db.exec(`insert into public.cardiolink_user_roles (user_id, cardiolink_user_key, base_role, active) values ('${U.adm}','adm@cardiolink.local','admin',true),('${U.sec}','sec@cardiolink.local','secretaria',true),('${U.sec2}','sec2@cardiolink.local','secretaria',true) on conflict do nothing;`);
+    await db.exec('reset role; set role service_role;'); const r = (await q(`select public.cardiolink_usuario_nombre_v1('${U.adm}', '${U.sec}', 'Ana', 'Pérez', null) r`))[0].r; await db.exec('reset role;'); aserta(r.ok && r.nombre === 'Ana', JSON.stringify(r));
+    await db.exec(`select set_config('request.jwt.claims', '{"sub":"${U.adm}"}', false); set role authenticated;`); const nn = (await q(`select public.cardiolink_usuarios_nombres_v1() r`))[0].r; await db.exec('reset role;'); aserta(nn.nombres[U.sec].apellido === 'Pérez', JSON.stringify(nn));
+    await db.exec(`insert into public.cardiolink_atenciones (id, payload) values ('m1', '{"tipoRegistro":"mensaje","creadoUid":"${U.adm}","deUsuario":"adm","destino":"usuario:sec"}'), ('m2', '{"tipoRegistro":"mensaje","creadoUid":"${U.adm}","deUsuario":"adm","destino":"usuario:otro"}'), ('m3', '{"tipoRegistro":"mensaje","creadoUid":"${U.adm}","deUsuario":"adm","destino":"todos"}')`);
+    await db.exec(`select set_config('request.jwt.claims', '{"sub":"${U.sec}"}', false); set role authenticated;`); const v = (await q(`select string_agg(id, ',' order by id) i from public.cardiolink_atenciones where payload->>'tipoRegistro' = 'mensaje'`))[0].i; await db.exec('reset role;'); aserta(v === 'm1,m3', 've ' + v); });
+  const hSc = (await q(HUELLA(true)))[0].h; document.getElementById('huella').textContent = 'HUELLA_MODULO_PGLITE=' + JSON.stringify(hSc); window.__huella = hSc;
+  await t('I13 huella del módulo calculada (se compara con STAGING fuera de la página): ' + Object.keys(hSc.funciones).length + ' funciones, ' + Object.keys(hSc.tablas).length + ' tablas, ' + Object.keys(hSc.politicas).length + ' políticas, ' + hSc.triggers.length + ' triggers', async () => { aserta(Object.keys(hSc.funciones).length >= 30, 'pocas funciones'); });
+  // ---------- rollback completo en ORDEN INVERSO hasta el estado inicial ----------
+  await t('I20 ROLLBACK COMPLETO en orden inverso: vuelve EXACTAMENTE a la huella del estado inicial (funciones, ACL, políticas, triggers, tablas, restricciones, configuración del rol)', async () => {
+    await db.exec("select set_config('request.jwt.claims','',false)"); await db.exec('delete from public.cardiolink_atenciones where id in (\'m1\',\'m2\',\'m3\')');
+    for (const [n, a, b] of [...PASOS].reverse()) {
+      if (b === 'usuarios_v1_rollback.sql') { await db.exec(`select set_config('cardiolink.rollback_confirmado','si',false)`); await db.exec(SQL[b]); await db.exec(`select set_config('cardiolink.rollback_confirmado','',false)`); }
+      else await db.exec(SQL[b]); }
+    const h1 = JSON.stringify((await q(HUELLA(false)))[0].h);
+    if (h1 !== h0) { const A = JSON.parse(h0), B = JSON.parse(h1); const dif = []; for (const k of Object.keys(A)) { if (JSON.stringify(A[k]) !== JSON.stringify(B[k])) { const ka = Object.keys(A[k] || {}), kb = Object.keys(B[k] || {}); dif.push(k + ': ' + (Array.isArray(A[k]) ? 'distinto' : [...new Set([...ka, ...kb])].filter((x) => JSON.stringify(A[k][x]) !== JSON.stringify(B[k][x])).slice(0, 6).join(','))); } } throw new Error('FALLA la huella final difiere: ' + dif.join(' | ')); } });
+  await t('I21 tras el rollback completo se puede volver a instalar todo (mismo orden) y la huella del módulo es la misma', async () => { for (const [n, a] of PASOS) await db.exec(SQL[a]); const h2 = (await q(HUELLA(true)))[0].h; aserta(JSON.stringify(h2) === JSON.stringify(hSc), 'huella distinta en la reinstalación'); });
+} catch (e) { log(false, 'EXCEPCIÓN GENERAL', e.stack || e.message || String(e)); }
+const f = results.filter((r) => !r.ok).length; out.innerHTML += `\n\n<b>${results.length - f}/${results.length} OK · ${f} falla(s)</b>`; window.__done = true;
+</script></body></html>

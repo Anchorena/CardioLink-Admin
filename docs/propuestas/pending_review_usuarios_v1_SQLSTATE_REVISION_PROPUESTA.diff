@@ -1,0 +1,99 @@
+--- a/docs/propuestas/pending_review_usuarios_v1.sql
++++ b/docs/propuestas/pending_review_usuarios_v1.sql
+@@ -479,19 +479,19 @@
+   IF p_activo THEN
+     IF v_tiene_c AND c.debe_cambiar THEN
+       IF c.activar_al_confirmar THEN RETURN jsonb_build_object('ok', true, 'cambio', false, 'estado', public.cardiolink_usuarios_estado_calc_v1(r.base_role, false, true, true, c.expira_en), 'revision', r.revision); END IF;
+-      IF p_revision_esperada IS NULL OR r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '40001', HINT = 'REVISION'; END IF;
++      IF p_revision_esperada IS NULL OR r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '55000', HINT = 'REVISION'; END IF;
+       UPDATE public.cardiolink_usuarios_credenciales_v1 SET activar_al_confirmar = true WHERE user_id = p_user_id;   -- sigue inactiva hasta que cambie la contraseña
+       PERFORM public.cardiolink_usuarios_evento_v1(p_user_id, 'activar', p_actor, 'servicio', jsonb_build_object('estado', 'desactivada'), jsonb_build_object('estado', 'pendiente_cambio_password'), p_motivo, NULL);
+       RETURN jsonb_build_object('ok', true, 'cambio', true, 'estado', public.cardiolink_usuarios_estado_calc_v1(r.base_role, false, true, true, c.expira_en), 'revision', r.revision);
+     END IF;
+     IF r.active THEN RETURN jsonb_build_object('ok', true, 'cambio', false, 'estado', 'activa', 'revision', r.revision); END IF;
+-    IF p_revision_esperada IS NULL OR r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '40001', HINT = 'REVISION'; END IF;
++    IF p_revision_esperada IS NULL OR r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '55000', HINT = 'REVISION'; END IF;
+     PERFORM public.cardiolink_usuarios_ctx_v1(p_actor, 'servicio', NULL, p_motivo);
+     UPDATE public.cardiolink_user_roles SET active = true, updated_by = p_actor WHERE user_id = p_user_id;
+     v_cambio := true;
+   ELSE
+     IF NOT r.active AND (NOT v_tiene_c OR NOT c.debe_cambiar OR NOT c.activar_al_confirmar) THEN RETURN jsonb_build_object('ok', true, 'cambio', false, 'estado', 'desactivada', 'revision', r.revision); END IF;
+-    IF p_revision_esperada IS NULL OR r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '40001', HINT = 'REVISION'; END IF;
++    IF p_revision_esperada IS NULL OR r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '55000', HINT = 'REVISION'; END IF;
+     PERFORM public.cardiolink_usuarios_ctx_v1(p_actor, 'servicio', NULL, p_motivo);
+     IF r.active THEN UPDATE public.cardiolink_user_roles SET active = false, updated_by = p_actor WHERE user_id = p_user_id; END IF;
+     IF v_tiene_c AND c.debe_cambiar AND c.activar_al_confirmar THEN
+@@ -521,7 +521,7 @@
+   SELECT * INTO r FROM public.cardiolink_user_roles WHERE user_id = p_user_id FOR UPDATE;
+   IF NOT FOUND THEN RAISE EXCEPTION 'La cuenta no tiene rol' USING ERRCODE = '22023', HINT = 'NO_ENCONTRADO'; END IF;
+   IF r.base_role IN ('owner', 'admin') OR p_user_id = p_actor THEN RAISE EXCEPTION 'Cuenta protegida: no se restablece desde este módulo' USING ERRCODE = '42501', HINT = 'CUENTA_PROTEGIDA'; END IF;
+-  IF p_revision_esperada IS NULL OR r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '40001', HINT = 'REVISION'; END IF;
++  IF p_revision_esperada IS NULL OR r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '55000', HINT = 'REVISION'; END IF;
+   SELECT * INTO c FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = p_user_id FOR UPDATE; v_tiene_c := FOUND;
+   v_activar := r.active OR (v_tiene_c AND c.debe_cambiar AND c.activar_al_confirmar);   -- una cuenta desactivada por el administrador NO se reactiva sola al cambiar la contraseña
+   v_exp := now() + make_interval(hours => coalesce(p_vence_horas, 72));
+@@ -558,7 +558,7 @@
+   END IF;
+   IF p_emision IS NULL OR p_session_id IS NULL THEN RAISE EXCEPTION 'Faltan la emisión y la sesión que confirman el cambio' USING ERRCODE = '22023', HINT = 'PARAMETRO'; END IF;
+   -- (1) la confirmación debe referirse a la emisión que el usuario vio: si el administrador restableció de nuevo mientras tanto, la contraseña actual en Auth NO es la que cambió el usuario
+-  IF p_emision <> c.emision_id THEN RAISE EXCEPTION 'La contraseña temporal fue restablecida mientras tanto: ingresá con la nueva' USING ERRCODE = '40001', HINT = 'CREDENCIAL_CAMBIO'; END IF;
++  IF p_emision <> c.emision_id THEN RAISE EXCEPTION 'La contraseña temporal fue restablecida mientras tanto: ingresá con la nueva' USING ERRCODE = '55000', HINT = 'CREDENCIAL_CAMBIO'; END IF;
+   IF c.expira_en < now() THEN RAISE EXCEPTION 'La contraseña temporal venció: el administrador debe restablecerla' USING ERRCODE = '55000', HINT = 'CREDENCIAL_VENCIDA'; END IF;
+   IF now() < c.activable_desde THEN RAISE EXCEPTION 'La cuenta se habilitará recién el %', c.activable_desde USING ERRCODE = '55000', HINT = 'ENFRIAMIENTO'; END IF;
+   -- (2) la sesión que confirma debe haberse creado DESPUÉS del restablecimiento (un JWT/sesión anterior no puede confirmar) y (3) no debe quedar ninguna otra sesión viva de la cuenta (la Edge Function las revoca con la API soportada antes de confirmar)
+--- a/docs/propuestas/pending_review_usuarios_v1_ensayo_pruebas.sql
++++ b/docs/propuestas/pending_review_usuarios_v1_ensayo_pruebas.sql
+@@ -378,16 +378,16 @@
+   PERFORM pg_temp.exige(pg_temp.asoc_md5() = m0, 'D4 las asociaciones deben conservarse idénticas al desactivar');
+   PERFORM pg_temp.exige((SELECT count(*) FROM public.cardiolink_usuarios_eventos_v1 WHERE user_id = sec AND accion = 'desactivar' AND actor = adm AND origen = 'servicio' AND motivo = 'prueba de desactivación') = 1, 'D4 auditoría de la desactivación con actor y motivo');
+   r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,false,%s)', adm, sec, rv)); PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,cambio}' = 'false', 'D4 desactivar de nuevo es idempotente (aun con revisión vieja)');
+-  r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,true,%s)', adm, sec, pg_temp.rev('sec1') - 1)); PERFORM pg_temp.exige(pg_temp.es_err(r, '40001', 'REVISION') AND pg_temp.ctx('sec1') IS NULL, 'D4 reactivar con revisión vieja debe rechazarse y no activar: ' || r::text);
+-  r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,true,NULL)', adm, sec)); PERFORM pg_temp.exige(pg_temp.es_err(r, '40001', 'REVISION') AND pg_temp.ctx('sec1') IS NULL, 'D4 reactivar sin revisión debe rechazarse: ' || r::text);
++  r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,true,%s)', adm, sec, pg_temp.rev('sec1') - 1)); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'REVISION') AND pg_temp.ctx('sec1') IS NULL, 'D4 reactivar con revisión vieja debe rechazarse y no activar: ' || r::text);
++  r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,true,NULL)', adm, sec)); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'REVISION') AND pg_temp.ctx('sec1') IS NULL, 'D4 reactivar sin revisión debe rechazarse: ' || r::text);
+   -- D5 reactivar: vuelve el acceso y las asociaciones vigentes
+   r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,true,%s)', adm, sec, pg_temp.rev('sec1')));
+   PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,cambio}' = 'true' AND r #>> '{v,estado}' = 'activa', 'D5 reactivar: ' || r::text);
+   PERFORM pg_temp.exige(pg_temp.ctx('sec1') = 'secretaria' AND pg_temp.run('authenticated', sec, 'public.cardiolink_profesionales_autorizados_secretaria_v1()') -> 'v' = to_jsonb(ARRAY[p1]) AND pg_temp.asoc_md5() = m0, 'D5 acceso y asociaciones restaurados');
+   -- D6 concurrencia: revisión vieja o ausente en un cambio real => 40001 REVISION
+   rv := pg_temp.rev('sec1');
+-  r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,false,%s)', adm, sec, rv - 1)); PERFORM pg_temp.exige(pg_temp.es_err(r, '40001', 'REVISION'), 'D6 revisión vieja: ' || r::text);
+-  r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,false,NULL)', adm, sec)); PERFORM pg_temp.exige(pg_temp.es_err(r, '40001', 'REVISION'), 'D6 revisión ausente: ' || r::text);
++  r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,false,%s)', adm, sec, rv - 1)); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'REVISION'), 'D6 revisión vieja: ' || r::text);
++  r := pg_temp.svc(format('public.cardiolink_usuario_estado_v1(%L,%L,false,NULL)', adm, sec)); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'REVISION'), 'D6 revisión ausente: ' || r::text);
+   PERFORM pg_temp.exige(pg_temp.ctx('sec1') = 'secretaria', 'D6 los rechazos no cambian nada');
+   -- D7 cuentas protegidas y objetivos inválidos
+   FOREACH m0 IN ARRAY ARRAY['adm2', 'own', 'adm'] LOOP
+@@ -401,7 +401,7 @@
+   r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', pg_temp.uid('nadie'), gen_random_uuid(), gen_random_uuid())); PERFORM pg_temp.exige(pg_temp.es_err(r, '42501', 'CUENTA_PROTEGIDA'), 'D7 confirmar sobre una cuenta sin rol');
+   -- D8 restablecimiento administrativo: la cuenta queda SIN acceso hasta que el titular cambie la nueva contraseña
+   rv := pg_temp.rev('sec1');
+-  r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s,%L)', adm, sec, rv - 1, 'olvidó la contraseña')); PERFORM pg_temp.exige(pg_temp.es_err(r, '40001', 'REVISION'), 'D8 restablecer con revisión vieja');
++  r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s,%L)', adm, sec, rv - 1, 'olvidó la contraseña')); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'REVISION'), 'D8 restablecer con revisión vieja');
+   r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s,%L)', adm, sec, rv, 'olvidó la contraseña'));
+   PERFORM pg_temp.exige(pg_temp.ok(r) AND r #>> '{v,estado}' = 'pendiente_cambio_password', 'D8 restablecer: ' || r::text);
+   PERFORM pg_temp.exige(pg_temp.ctx('sec1') IS NULL AND (SELECT debe_cambiar AND activar_al_confirmar FROM public.cardiolink_usuarios_credenciales_v1 WHERE user_id = sec), 'D8 sin acceso hasta el cambio; se reactivará al confirmar');
+@@ -419,10 +419,10 @@
+     s_new := pg_temp.sesion(sec);   -- sesión nueva, pero la anterior sigue viva (la Edge Function no la revocó)
+     r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', sec, e1, s_new)); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'SESIONES_ANTERIORES') AND pg_temp.ctx('sec1') IS NULL, 'D8c con una sesión anterior viva NO se habilita: ' || r::text);
+     UPDATE auth.sessions SET not_after = now() - interval '1 second' WHERE id = s_old;   -- vencida: ya no cuenta como viva
+-    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', sec, gen_random_uuid(), s_new)); PERFORM pg_temp.exige(pg_temp.es_err(r, '40001', 'CREDENCIAL_CAMBIO'), 'D8c emisión equivocada: ' || r::text);
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', sec, gen_random_uuid(), s_new)); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'CREDENCIAL_CAMBIO'), 'D8c emisión equivocada: ' || r::text);
+     -- restablecimiento doble (carrera entre el cambio del usuario y un nuevo restablecimiento del administrador): la confirmación de la emisión vieja se rechaza
+     r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s,%L)', adm, sec, (SELECT revision FROM public.cardiolink_user_roles WHERE user_id = sec), 'segundo restablecimiento')); PERFORM pg_temp.exige(pg_temp.ok(r) AND pg_temp.emision(sec) <> e1, 'D8c el segundo restablecimiento cambia la emisión: ' || r::text);
+-    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', sec, e1, s_new)); PERFORM pg_temp.exige(pg_temp.es_err(r, '40001', 'CREDENCIAL_CAMBIO') AND pg_temp.ctx('sec1') IS NULL, 'D8c confirmar con la emisión VIEJA tras otro restablecimiento: ' || r::text);
++    r := pg_temp.svc(format('public.cardiolink_usuario_credencial_confirmar_v1(%L,%L,%L)', sec, e1, s_new)); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'CREDENCIAL_CAMBIO') AND pg_temp.ctx('sec1') IS NULL, 'D8c confirmar con la emisión VIEJA tras otro restablecimiento: ' || r::text);
+     -- enfriamiento opcional: la cuenta no se habilita antes de la hora indicada
+     r := pg_temp.svc(format('public.cardiolink_usuario_credencial_emitir_v1(%L,%L,%s,%L,72,3600)', adm, sec, (SELECT revision FROM public.cardiolink_user_roles WHERE user_id = sec), 'sospecha de compromiso')); PERFORM pg_temp.exige(pg_temp.ok(r), 'D8d restablecer con enfriamiento: ' || r::text);
+     r := pg_temp.cambiar(sec); PERFORM pg_temp.exige(pg_temp.es_err(r, '55000', 'ENFRIAMIENTO') AND pg_temp.ctx('sec1') IS NULL, 'D8d antes de la hora de habilitación no se activa: ' || r::text);
+--- a/tests/qa-usuarios-v1/ensayo-qa.html
++++ b/tests/qa-usuarios-v1/ensayo-qa.html
+@@ -54,7 +54,7 @@
+     ['la estructura permitiría confundir "vencida" con "pendiente"', "WHEN coalesce(p_debe_cambiar, false) AND coalesce(p_activar_al_confirmar, false) AND p_expira_en < now() THEN 'password_temporal_vencida'", "WHEN false THEN 'password_temporal_vencida'"],
+     ['la ventana residual del JWT no se calcularía', "IF v_ult IS NOT NULL THEN v_act := greatest(v_act, v_ult + make_interval(secs => p_jwt_exp_seg)); END IF;", "IF false THEN NULL; END IF;"],
+     ['una contraseña temporal vencida se aceptaría', "IF c.expira_en < now() THEN RAISE EXCEPTION 'La contraseña temporal venció", "IF false THEN RAISE EXCEPTION 'La contraseña temporal venció"],
+-    ['un cambio con revisión vieja se aplicaría', "IF p_revision_esperada IS NULL OR r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '40001', HINT = 'REVISION'; END IF;\n    PERFORM public.cardiolink_usuarios_ctx_v1(p_actor, 'servicio', NULL, p_motivo);\n    UPDATE public.cardiolink_user_roles SET active = true", "PERFORM public.cardiolink_usuarios_ctx_v1(p_actor, 'servicio', NULL, p_motivo);\n    UPDATE public.cardiolink_user_roles SET active = true"]];
++    ['un cambio con revisión vieja se aplicaría', "IF p_revision_esperada IS NULL OR r.revision <> p_revision_esperada THEN RAISE EXCEPTION 'La cuenta cambió: recargá y reintentá' USING ERRCODE = '55000', HINT = 'REVISION'; END IF;\n    PERFORM public.cardiolink_usuarios_ctx_v1(p_actor, 'servicio', NULL, p_motivo);\n    UPDATE public.cardiolink_user_roles SET active = true", "PERFORM public.cardiolink_usuarios_ctx_v1(p_actor, 'servicio', NULL, p_motivo);\n    UPDATE public.cardiolink_user_roles SET active = true"]];
+   for (const [desc, de, a] of MUT) {
+     const db = await base(); if (!ENSAYO.includes(de)) { log(false, 'mutación no aplicable (texto no encontrado): ' + desc); continue; }
+     const E = ENSAYO.replace(de, a); let msg = null; try { await db.exec(E); } catch (e) { msg = String(e.message || e); }

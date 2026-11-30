@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>QA · H3-B aislamiento de lectura de mensajes para secretaría · PGlite</title>
+<style>body{font:13px/1.5 system-ui;margin:16px}pre{white-space:pre-wrap}.ok{color:#166534}.fail{color:#b91c1c;font-weight:700}</style></head>
+<body><h2>QA local del aislamiento de LECTURA de mensajes (H3-B) sobre PostgreSQL real (PGlite)</h2>
+<p>Usa copias EXACTAS de la política, de la función de permisos y del normalizador de logins de STAGING/Production, y un conjunto de mensajes con la FORMA de los de Production (generales, dirigidos, con y sin creadoUid, remitente declarado distinto). Se prueba sola y combinada con la guarda de escritura.</p><pre id="out">cargando…</pre>
+<script type="module">
+import { PGlite } from 'https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.2.17/dist/index.js';
+const out = document.getElementById('out'); const results = []; window.__results = results; window.__done = false;
+const log = (ok, name, extra) => { results.push({ ok, name, extra: extra || '' }); out.innerHTML += `\n<span class="${ok ? 'ok' : 'fail'}">${ok ? 'OK  ' : 'FALLA'}</span> ${name}${extra ? ' — ' + String(extra).slice(0, 240) : ''}`; };
+const texto = async (f) => (await fetch(f + '?' + Date.now())).text();
+const P = '../../docs/propuestas/pending_review_';
+let db; const q = (s) => db.query(s).then((r) => r.rows);
+async function t(n, fn) { try { const r = await fn(); log(true, n, typeof r === 'string' ? r : ''); } catch (e) { log(false, n, e.message || String(e)); } }
+async function err(fn) { try { await fn(); return null; } catch (e) { try { await db.exec('rollback'); } catch (_e) { /* ok */ } try { await db.exec('reset role'); } catch (_e) { /* ok */ } return e; } }
+const aserta = (c, m) => { if (!c) throw new Error('FALLA ' + m); };
+const U = { own: '00000000-0000-4000-8000-000000000001', sec1: '00000000-0000-4000-8000-000000000003', sec2: '00000000-0000-4000-8000-000000000004', med: '00000000-0000-4000-8000-000000000005', sinrol: '00000000-0000-4000-8000-000000000009' };
+const msg = (id, p) => `('${id}', '${JSON.stringify(Object.assign({ tipoRegistro: 'mensaje', texto: 't', leidoPor: [] }, p))}')`;
+async function base() {
+  db = new PGlite();
+  await db.exec(`
+    create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls;
+    create schema auth; create function auth.uid() returns uuid language sql stable as $$ select nullif(nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub', '')::uuid $$;
+    grant usage on schema auth, public to anon, authenticated, service_role; grant execute on function auth.uid() to anon, authenticated, service_role;
+    create table auth.users (id uuid primary key, email text, created_at timestamptz default now());
+    create table public.cardiolink_user_roles (user_id uuid primary key, cardiolink_user_key text, base_role text not null, active boolean not null default true, professional_id text);
+    insert into public.cardiolink_user_roles values ('${U.own}','matias@cardiolink.local','owner',true,null),('${U.sec1}','xime@cardiolink.local','secretaria',true,null),('${U.sec2}','ana@cardiolink.local','secretaria',true,null),('${U.med}','rogelio@cardiolink.local','medico',true,'dr_x');
+    create function public.cardiolink_ctx_rol_v1() returns text language sql stable security definer set search_path to 'pg_catalog','public' as $f$ select r.base_role from public.cardiolink_user_roles r where auth.uid() is not null and r.user_id=auth.uid() and r.active is true $f$;
+    create function public.cardiolink_ctx_prof_v1() returns text language sql stable security definer set search_path to 'pg_catalog','public' as $f$ select r.professional_id from public.cardiolink_user_roles r where auth.uid() is not null and r.user_id=auth.uid() and r.active is true and r.base_role='medico' $f$;
+    grant execute on function public.cardiolink_ctx_rol_v1(), public.cardiolink_ctx_prof_v1() to authenticated;
+    -- copia EXACTA (md5 232ec124... en Production)
+    CREATE OR REPLACE FUNCTION public.cardiolink_login_cliente_v1(p text) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $function$
+     SELECT pg_catalog.regexp_replace(pg_catalog.translate(pg_catalog.lower(pg_catalog.btrim(pg_catalog.split_part(coalesce(p,''),'@',1))), 'áàäâãéèëêíìïîóòöôõúùüûñç','aaaaaeeeeiiiiooooouuuunc'), '\\s+','_','g') $function$;
+    grant execute on function public.cardiolink_login_cliente_v1(text) to authenticated, service_role;
+    CREATE OR REPLACE FUNCTION public.cardiolink_atencion_permitida_v2(p_payload jsonb, p_rol text, p_prof text) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $function$
+     SELECT CASE WHEN p_rol IN ('owner','admin') THEN true WHEN p_rol = 'secretaria' THEN coalesce(p_payload->>'tipoRegistro','') <> 'config'
+       WHEN p_rol = 'medico' THEN nullif(pg_catalog.btrim(p_prof),'') IS NOT NULL AND p_prof = p_payload->>'profesionalId' AND coalesce(p_payload->>'tipoRegistro','') NOT IN ('mensaje','config') ELSE false END $function$;
+    grant execute on function public.cardiolink_atencion_permitida_v2(jsonb,text,text) to authenticated;
+    create table public.cardiolink_atenciones (id text primary key, payload jsonb not null, updated_at timestamptz default now());
+    alter table public.cardiolink_atenciones enable row level security; grant select, insert, update, delete on public.cardiolink_atenciones to authenticated;
+    create policy cardiolink_atenciones_select on public.cardiolink_atenciones for select to authenticated using (public.cardiolink_atencion_permitida_v2(payload, (select public.cardiolink_ctx_rol_v1()), (select public.cardiolink_ctx_prof_v1())));
+    create policy cardiolink_atenciones_insert on public.cardiolink_atenciones for insert to authenticated with check (public.cardiolink_atencion_permitida_v2(payload, (select public.cardiolink_ctx_rol_v1()), (select public.cardiolink_ctx_prof_v1())));
+    create policy cardiolink_atenciones_update on public.cardiolink_atenciones for update to authenticated using (public.cardiolink_atencion_permitida_v2(payload, (select public.cardiolink_ctx_rol_v1()), (select public.cardiolink_ctx_prof_v1()))) with check (public.cardiolink_atencion_permitida_v2(payload, (select public.cardiolink_ctx_rol_v1()), (select public.cardiolink_ctx_prof_v1())));
+    create policy cardiolink_atenciones_delete on public.cardiolink_atenciones for delete to authenticated using (public.cardiolink_atencion_permitida_v2(payload, (select public.cardiolink_ctx_rol_v1()), (select public.cardiolink_ctx_prof_v1())));
+    create policy cardiolink_atenciones_config_solo_admin_v1 on public.cardiolink_atenciones as restrictive for all to authenticated using ((id <> '__cardiolink_config_v1') or ((select public.cardiolink_ctx_rol_v1()) = any (array['owner','admin']))) with check ((id <> '__cardiolink_config_v1') or ((select public.cardiolink_ctx_rol_v1()) = any (array['owner','admin'])));
+    insert into public.cardiolink_atenciones (id, payload) values
+      ('a1', '{"tipoRegistro":null,"paciente":"P1","profesionalId":"dr_x"}'), ('__cardiolink_config_v1', '{"tipoRegistro":"config"}'),
+      ${[
+        msg('m_todos', { creadoUid: U.own, deUsuario: 'matias', destino: 'todos' }),
+        msg('m_rol_sec', { creadoUid: U.own, deUsuario: 'matias', destino: 'rol:secretaria' }),
+        msg('m_rol_med', { creadoUid: U.own, deUsuario: 'matias', destino: 'rol:medico' }),
+        msg('m_a_sec1', { creadoUid: U.own, deUsuario: 'matias', destino: 'usuario:xime' }),
+        msg('m_a_sec2', { creadoUid: U.own, deUsuario: 'matias', destino: 'usuario:ana' }),
+        msg('m_priv_duenio_medico', { creadoUid: U.own, deUsuario: 'matias', destino: 'usuario:rogelio' }),
+        msg('m_de_sec1', { creadoUid: U.sec1, deUsuario: 'xime', destino: 'usuario:rogelio' }),
+        msg('m_de_sec1_remitente_otro', { creadoUid: U.sec1, deUsuario: 'otro_nombre', destino: 'usuario:matias' }),
+        msg('m_legacy_de_sec1', { deUsuario: 'Xime', destino: 'usuario:matias' }),
+        msg('m_legacy_de_otro', { deUsuario: 'rogelio', destino: 'usuario:matias' }),
+        msg('m_legacy_a_sec1', { deUsuario: 'rogelio', destino: 'usuario:xime' }),
+        msg('m_legacy_sin_destino', { deUsuario: 'rogelio' }),
+        msg('m_remitente_falso', { creadoUid: U.own, deUsuario: 'xime', destino: 'usuario:matias' })
+      ].join(',')};`);
+}
+async function como(uid, sql) { await db.exec(`select set_config('request.jwt.claims', ${uid ? `'{"sub":"${uid}"}'` : "''"}, false); reset role; set role authenticated;`); try { return await q(sql); } finally { await db.exec(`reset role; select set_config('request.jwt.claims', '', false);`); } }
+const ids = async (uid, extra) => (await como(uid, `select id from public.cardiolink_atenciones where payload->>'tipoRegistro' = 'mensaje' ${extra || ''} order by id`)).map((r) => r.id);
+const intentar = async (uid, sql) => err(() => como(uid, sql));
+const rechazo = (e) => e && (e.code === '42501' || /Mensaje rechazado|row-level/.test(String(e.message)));
+const TODOS = ['m_a_sec1', 'm_a_sec2', 'm_de_sec1', 'm_de_sec1_remitente_otro', 'm_legacy_a_sec1', 'm_legacy_de_otro', 'm_legacy_de_sec1', 'm_legacy_sin_destino', 'm_priv_duenio_medico', 'm_remitente_falso', 'm_rol_med', 'm_rol_sec', 'm_todos'];
+try {
+  const INCR = await texto(P + 'atenciones_mensajes_lectura_secretaria_v1.sql'), RB = await texto(P + 'atenciones_mensajes_lectura_secretaria_v1_rollback.sql'), GUARDA = await texto(P + 'atenciones_mensajes_secretaria_v1.sql');
+  await base();
+  await t('L0 DIAGNÓSTICO (antes): una secretaria lee los 13 mensajes (también los dirigidos a otras personas); el dueño también', async () => { aserta((await ids(U.sec1)).join() === TODOS.join(), (await ids(U.sec1)).join()); aserta((await ids(U.own)).length === 13, 'dueño'); });
+  await t('L1 aplicar la propuesta: sin errores; re-aplicar se rechaza; funciones no ejecutables por anon', async () => { await db.exec(INCR); const m = await err(() => db.exec(INCR)); aserta(m && /ya está aplicado/.test(m.message), String(m)); const f = await q(`select has_function_privilege('anon','public.cardiolink_login_propio_v1()','EXECUTE') a, has_function_privilege('authenticated','public.cardiolink_login_propio_v1()','EXECUTE') b`); aserta(f[0].a === false && f[0].b === true, JSON.stringify(f)); });
+  await t('L2 la secretaria ve sólo lo que le corresponde: generales, dirigidos a su login (con y sin creadoUid), los que creó y los antiguos sin creadoUid cuyo remitente es su login (normalizado: "Xime" = xime)', async () => {
+    const v = await ids(U.sec1); aserta(v.join() === ['m_a_sec1', 'm_de_sec1', 'm_de_sec1_remitente_otro', 'm_legacy_a_sec1', 'm_legacy_de_sec1', 'm_legacy_sin_destino', 'm_rol_sec', 'm_todos'].join(), v.join()); });
+  await t('L3 NO ve: mensajes privados ajenos (dueño→médico, dueño→otra secretaria), dirigidos al rol médico, ni los antiguos de otro remitente hacia terceros', async () => { const v = await ids(U.sec1); for (const x of ['m_priv_duenio_medico', 'm_a_sec2', 'm_rol_med', 'm_legacy_de_otro', 'm_remitente_falso']) aserta(!v.includes(x), 've ' + x); });
+  await t('L4 otra secretaria ve sólo lo suyo: generales y lo dirigido a ella; no los de la primera', async () => { const v = await ids(U.sec2); aserta(v.join() === ['m_a_sec2', 'm_legacy_sin_destino', 'm_rol_sec', 'm_todos'].join(), v.join()); });
+  await t('L5 el remitente declarado (deUsuario) NO es autoridad cuando hay creadoUid: "m_remitente_falso" (deUsuario=xime pero creado por el dueño) NO es visible para xime, y "m_de_sec1_remitente_otro" es visible para quien lo creó (creadoUid) aunque deUsuario diga otro nombre, y un deUsuario ajeno no da acceso', async () => {
+    aserta((await ids(U.sec1)).includes('m_de_sec1_remitente_otro'), 'su mensaje'); aserta(!(await ids(U.sec2)).includes('m_de_sec1_remitente_otro'), 'otra secretaria'); });
+  await t('L6 NO CAMBIA a otros roles ni a otras filas: dueño ve los 13; la secretaria sigue viendo las atenciones y no la config; el médico sigue sin mensajes por la política de rol', async () => {
+    aserta((await ids(U.own)).length === 13, 'dueño'); const a = await como(U.sec1, "select id from public.cardiolink_atenciones where payload->>'tipoRegistro' is distinct from 'mensaje' order by id"); aserta(a.map((x) => x.id).join() === 'a1', 'atenciones: ' + a.map((x) => x.id)); aserta((await ids(U.med)).length === 0, 'médico'); });
+  await t('L7 sin sesión, sin rol activo o con rol desactivado: no se ve ningún mensaje', async () => { await db.exec(`insert into public.cardiolink_user_roles values ('${U.sinrol}','x@cardiolink.local','secretaria',false,null)`); aserta((await ids(U.sinrol)).length === 0 && (await ids(null)).length === 0, 'vio mensajes'); });
+  await t('L8 desactivar a la secretaria corta la lectura de inmediato (la identidad sale del servidor)', async () => { await db.exec(`update public.cardiolink_user_roles set active = false where user_id = '${U.sec2}'`); aserta((await ids(U.sec2)).length === 0, 'sigue viendo'); await db.exec(`update public.cardiolink_user_roles set active = true where user_id = '${U.sec2}'`); });
+  await t('L9 UPDATE/DELETE por id de un mensaje que no puede ver afecta 0 filas (la política restrictiva también filtra las sentencias con WHERE)', async () => {
+    const r = await q(`select 1`); await como(U.sec1, `update public.cardiolink_atenciones set payload = jsonb_set(payload, '{texto}', '"x"') where id = 'm_priv_duenio_medico'`); await como(U.sec1, `delete from public.cardiolink_atenciones where id = 'm_priv_duenio_medico'`);
+    const f = await q("select payload->>'texto' t from public.cardiolink_atenciones where id = 'm_priv_duenio_medico'"); aserta(f.length === 1 && f[0].t === 't', 'se modificó o borró: ' + JSON.stringify(f)); });
+  await t('L10 combinada con la GUARDA de escritura: lo legítimo funciona (enviar propio, marcar leído un general, borrar propio) y lo indebido se rechaza (suplantar remitente)', async () => {
+    await db.exec(GUARDA);
+    aserta(!(await intentar(U.sec1, `insert into public.cardiolink_atenciones (id, payload) values ('n1', '{"tipoRegistro":"mensaje","creadoUid":"${U.sec1}","deUsuario":"xime","destino":"rol:medico","texto":"hola","leidoPor":[]}')`)), 'enviar');
+    aserta((await ids(U.sec1)).includes('n1'), 've su mensaje enviado'); aserta(!(await intentar(U.sec1, `update public.cardiolink_atenciones set payload = jsonb_set(payload, '{leidoPor}', '["xime"]') where id = 'm_todos'`)), 'marcar leído');
+    aserta(rechazo(await intentar(U.sec1, `insert into public.cardiolink_atenciones (id, payload) values ('n2', '{"tipoRegistro":"mensaje","creadoUid":"${U.own}","deUsuario":"matias","destino":"todos","texto":"falso"}')`)), 'suplantar'); aserta(!(await intentar(U.sec1, `delete from public.cardiolink_atenciones where id = 'n1'`)), 'borrar propio'); });
+  await t('L11 el historial existente se conserva: ningún mensaje se borró ni modificó por aplicar y revertir (el dueño sigue viendo los 13 + los de las pruebas)', async () => { const n = (await q("select count(*)::int c from public.cardiolink_atenciones where payload->>'tipoRegistro' = 'mensaje'"))[0].c; aserta(n === 13, 'mensajes ' + n); });
+  await t('L12 ROLLBACK: quita política y funciones; la secretaria vuelve al comportamiento anterior (ve los 13); re-aplicable; rollback repetido se rechaza', async () => {
+    await db.exec(RB); aserta((await ids(U.sec1)).length === 13, 'tras rollback'); aserta((await q("select count(*)::int c from pg_policy where polname = 'cardiolink_atenciones_mensajes_lectura_v1'"))[0].c === 0, 'política'); const m = await err(() => db.exec(RB)); aserta(m && /no está aplicado/.test(m.message), String(m)); await db.exec(INCR); });
+  await t('L15 ENSAYO REVERSIBLE COMBINADO generado (el mismo que se correrá en STAGING): termina en ENSAYO_PROTECCION_OK y no deja nada', async () => {
+    const ENS = await texto(P + 'atenciones_mensajes_proteccion_v1_ensayo_reversible.sql'); await base(); const antes = JSON.stringify(await q("select id, payload from public.cardiolink_atenciones order by id")); const pol0 = (await q("select count(*)::int c from pg_policy"))[0].c;
+    const e = await err(() => db.exec(ENS)); aserta(e && /ENSAYO_PROTECCION_OK/.test(String(e.message || e)), 'resultado: ' + (e ? String(e.message || e).slice(0, 500) : 'sin error')); aserta(JSON.stringify(await q("select id, payload from public.cardiolink_atenciones order by id")) === antes, 'quedaron filas'); aserta((await q("select count(*)::int c from pg_policy"))[0].c === pol0, 'quedó una política'); return String(e.message || e).slice(0, 80); });
+  await t('L15b el ensayo FALLA si la política de lectura no filtrara (mutación)', async () => {
+    const ENS = (await texto(P + 'atenciones_mensajes_proteccion_v1_ensayo_reversible.sql')).replace("AS RESTRICTIVE FOR SELECT", "AS PERMISSIVE FOR SELECT"); await base(); const e = await err(() => db.exec(ENS)); aserta(e && !/ENSAYO_PROTECCION_OK/.test(String(e.message || e)) && /FALLA L1/.test(String(e.message || e)), 'el ensayo no detectó la mutación: ' + (e && String(e.message || e).slice(0, 200))); });
+  const MUT = [
+    ['la secretaria viera todo (sin filtrar por destino)', "WHEN p_rol = 'secretaria' THEN coalesce(", "WHEN p_rol = 'secretaria' THEN true OR coalesce("],
+    ['no se respetara el login propio en los dirigidos', "(p_login IS NOT NULL AND p_payload ->> 'destino' LIKE 'usuario:%' AND pg_catalog.substr(p_payload ->> 'destino', 9) = p_login)", 'false'],
+    ['los mensajes propios (creadoUid) quedaran ocultos', "(p_uid IS NOT NULL AND p_payload ->> 'creadoUid' = p_uid::text)", 'false'],
+    ['los antiguos sin creadoUid dejaran de ser visibles para su remitente', "(p_login IS NOT NULL AND p_payload ->> 'creadoUid' IS NULL AND public.cardiolink_login_cliente_v1(p_payload ->> 'deUsuario') = p_login)", 'false'],
+    ['el remitente declarado diera acceso aunque exista creadoUid', "p_payload ->> 'creadoUid' IS NULL AND public.cardiolink_login_cliente_v1", "true AND public.cardiolink_login_cliente_v1"],
+    ['los mensajes generales quedaran ocultos', "IN ('todos', 'rol:secretaria')", "IN ('nada')"],
+    ['el rol médico quedara filtrado', "WHEN p_rol IN ('owner', 'admin', 'medico') THEN true", "WHEN p_rol IN ('owner', 'admin') THEN true"],
+    ['un rol desconocido pudiera leer', "ELSE false END\n$f$;\nREVOKE ALL ON FUNCTION public.cardiolink_mensaje_visible_secretaria_v1", "ELSE true END\n$f$;\nREVOKE ALL ON FUNCTION public.cardiolink_mensaje_visible_secretaria_v1"],
+    ['la política dejara de ser restrictiva (se sumaría a las existentes)', "AS RESTRICTIVE FOR SELECT", "AS PERMISSIVE FOR SELECT"]
+  ];
+  const bateria = async (sql) => {
+    await base(); await db.exec(sql); const f = []; const ver = async (n, fn) => { try { await fn(); } catch (e) { f.push(n); try { await db.exec('reset role'); } catch (_e) { /* ok */ } } };
+    await ver('L2', async () => { const v = (await ids(U.sec1)).join(); if (v !== ['m_a_sec1', 'm_de_sec1', 'm_de_sec1_remitente_otro', 'm_legacy_a_sec1', 'm_legacy_de_sec1', 'm_legacy_sin_destino', 'm_rol_sec', 'm_todos'].join()) throw new Error(v); });
+    await ver('L4', async () => { const v = (await ids(U.sec2)).join(); if (v !== ['m_a_sec2', 'm_legacy_sin_destino', 'm_rol_sec', 'm_todos'].join()) throw new Error(v); });
+    await ver('L6', async () => { if ((await ids(U.own)).length !== 13) throw new Error('dueño'); });
+    await ver('L6m', async () => { await db.exec(`insert into public.cardiolink_atenciones values ('mm', '{"tipoRegistro":"mensaje","profesionalId":"dr_x","creadoUid":"${U.med}","destino":"todos"}')`); }); await ver('rolmed', async () => { const r = await q(`select public.cardiolink_mensaje_visible_secretaria_v1('{"tipoRegistro":"mensaje","destino":"usuario:z"}'::jsonb, 'medico', 'rogelio', '${U.med}') v`); if (r[0].v !== true) throw new Error('médico'); });
+    await ver('rolx', async () => { const r = await q(`select public.cardiolink_mensaje_visible_secretaria_v1('{"tipoRegistro":"mensaje","destino":"todos"}'::jsonb, 'otro', 'x', null) v`); if (r[0].v !== false) throw new Error('rol desconocido'); });
+    return f; };
+  await t('L13 la batería de mutaciones pasa limpia sobre el SQL real (sin falsos positivos)', async () => { const f = await bateria(INCR); aserta(f.length === 0, f.join(',')); });
+  for (const [d, de, a] of MUT) await t('L14 mutación: si ' + d + ', la batería la DETECTA', async () => { aserta(INCR.split(de).length === 2, 'mutación no aplicable'); const f = await bateria(INCR.replace(de, a)); aserta(f.length > 0, 'NO detectada'); return f.join(','); });
+} catch (e) { log(false, 'EXCEPCIÓN GENERAL', e.stack || e.message || String(e)); }
+const f = results.filter((r) => !r.ok).length; out.innerHTML += `\n\n<b>${results.length - f}/${results.length} OK · ${f} falla(s)</b>`; window.__done = true;
+</script></body></html>

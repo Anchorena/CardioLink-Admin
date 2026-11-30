@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QA · Usuarios y permisos (interfaz) · Bloque 3</title>
+<link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../cardiolink-ui.css"><link rel="stylesheet" href="../../cardiolink-config-v1.css"><link rel="stylesheet" href="../../cardiolink-usuarios-permisos-v1.css">
+<style>body{margin:0}#resultados{white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;padding:12px;background:#0b1220;color:#d1d5db}.ok{color:#86efac}.fail{color:#fca5a5;font-weight:700}main.main{padding:16px;margin:0!important;max-width:1180px}</style></head>
+<body>
+<main class="main">
+  <p class="session-user" id="usuarioActivoBox">admin@cardiolink.local</p>
+  <section id="config" class="section visible"><div class="config-grid">
+    <button type="button" data-config-v1-section="usuarios" hidden>Usuarios y permisos</button>
+    <section class="config-v1a-region" data-config-v1-region="usuarios"><div class="config-v1a-region-grid" data-config-v1-body="usuarios">
+      <div id="cfgUsuariosSistemaV1A" class="solo-config" data-config-access="admin"><div class="config-v1a-editor-kind">Compatibilidad</div><h3>Usuarios, roles y permisos (heredado)</h3><p class="muted">Configuración heredada: se conserva sin cambios.</p>
+        <input id="usrNombre"><input id="usrUsuario"><select id="usrRol"></select><input id="usrProfesionalId"><input id="usrEspecialidad"><button type="button" id="btnAddUsuarioSistema">Agregar</button><button type="button" id="btnNuevoUsuario3101">Nuevo</button><button type="button" onclick="limpiarUsuariosDuplicados()">Limpiar duplicados</button>
+        <ul><li><button type="button" class="user-edit-row-3101">Editar</button></li></ul></div>
+      <div id="cfgAsociacionesSecretariaV1" class="solo-config"><h3>Asociaciones secretaria–médico (heredado)</h3></div>
+    </div></section>
+  </div></section>
+</main>
+<pre id="resultados" aria-live="polite"></pre>
+<script>
+/* Globales que en la aplicación real define app.js (el módulo los usa por nombre). */
+let supabaseClient = null; let usuarioSupabase = { email: 'admin@cardiolink.local' };
+function puedeGestionarUsuariosPermisos() { return window.__permiso !== false; }
+const P = new URLSearchParams(location.search);
+window.__permiso = P.get('permiso') !== '0'; if (P.get('tema') === 'oscuro') document.body.classList.add('dark');
+/* Espías: nada debe escribirse en almacenamiento, cookies ni consola con secretos */
+window.__esp = { storage: [], idb: 0, cookie: 0, consola: [], portapapeles: [], confirms: [] };
+['setItem', 'removeItem'].forEach((m) => { const o = Storage.prototype[m]; Storage.prototype[m] = function () { window.__esp.storage.push(m + ':' + arguments[0]); return o.apply(this, arguments); }; });
+try { const o = indexedDB.open.bind(indexedDB); indexedDB.open = function () { window.__esp.idb++; return o.apply(null, arguments); }; } catch (_e) { /* sin indexedDB */ }
+['log', 'info', 'debug', 'warn', 'error'].forEach((m) => { const o = console[m].bind(console); console[m] = function () { window.__esp.consola.push(Array.from(arguments).map(String).join(' ')); return o.apply(null, arguments); }; });
+Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: (t) => { window.__esp.portapapeles.push(String(t)); return Promise.resolve(); } } });
+window.confirm = (m) => { window.__esp.confirms.push(m); return window.__confirmar !== false; };
+</script>
+<script src="ui-usuarios-mock.js"></script>
+<script>const __srv = UsuariosMockV1.crearServidor(); window.__srv = __srv; supabaseClient = __srv.cliente;</script>
+<script src="../../cardiolink-usuarios-permisos-core-v1.js"></script>
+<script src="ui-usuarios-cargador.js"></script>
+<script src="ui-usuarios-escenas.js"></script>
+<script src="ui-usuarios-pruebas.js"></script>
+</body></html>
